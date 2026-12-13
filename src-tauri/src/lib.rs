@@ -2,6 +2,7 @@
 
 pub mod bookmarks;
 pub mod commands;
+pub mod concat;
 pub mod menu;
 pub mod merge;
 #[cfg(target_os = "macos")]
@@ -27,6 +28,7 @@ use commands::{
     search, search_density, search_hit_at, search_nav, start_filter, take_pending_open,
     validate_filter, validate_query,
 };
+use concat::{concat_member_paths, concat_members, expand_glob_paths, open_concat};
 use merge::{merge_position_at_time, merge_sources, open_merge};
 use overview::{cancel_overview, get_timeline, start_overview};
 use remote::{cancel_listing, list_ssh_hosts, remote_home, sftp_list_stream};
@@ -101,6 +103,10 @@ pub fn run() {
             open_merge,
             merge_position_at_time,
             merge_sources,
+            open_concat,
+            concat_member_paths,
+            concat_members,
+            expand_glob_paths,
             start_overview,
             cancel_overview,
             get_timeline

@@ -163,6 +163,35 @@ fn temp_sink() -> Result<TempSink> {
     })
 }
 
+/// temp_dir()/riffle-gz/ 아래에 이름 있는 빈 임시 파일을 만들고
+/// (지연 소스 읽기용 LogFile, 임시 파일 경로)를 반환한다.
+/// 이어 보기(concat) 멤버용: 읽기/쓰기 fd 모두 잡아 두지 않으며
+/// (읽기는 지연 소스, 쓰기는 해제 시점에 GzWriter::open_lazy가 연다)
+/// 경로는 호출 측이 작업이 끝난 뒤 삭제해야 한다.
+fn temp_sink_lazy() -> Result<(LogFile, PathBuf)> {
+    let dir = std::env::temp_dir().join(TEMP_DIR_NAME);
+    std::fs::create_dir_all(&dir)?;
+
+    let temp_path = unique_temp_path(&dir);
+    // 자리만 만들고 쓰기 fd는 즉시 닫는다 (해제 시점에 다시 연다)
+    if let Err(e) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    {
+        return Err(e.into());
+    }
+    // 읽기는 지연 소스(읽을 때마다 open)로 하므로 fd를 잡아 두지 않는다
+    let log_file = match LogFile::open_lazy(&temp_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+    };
+    Ok((log_file, temp_path))
+}
+
 /// .gz 파일을 열어 해제 대상 LogFile과 GzWriter를 만든다.
 ///
 /// 임시 파일을 temp_dir()/riffle-gz/ 아래에 만들고 즉시 unlink한다.
@@ -196,6 +225,31 @@ pub fn open_gzip(path: &Path) -> Result<(LogFile, GzWriter)> {
     ))
 }
 
+/// 이어 보기 멤버의 gzip 해제 소스.
+/// 로컬 경로는 처리 시점에 fd를 열고(멤버 수만큼 fd를 잡지 않기 위해),
+/// 원격 RandomRead는 프로토콜 핸들이라 열기 시점에 보유한다.
+pub enum GzMemberSource {
+    /// 로컬 .gz 경로 — build()가 멤버를 처리할 때 File::open한다
+    Local(PathBuf),
+    /// 원격 랜덤 액세스 소스 — SFTP/S3 프로토콜 핸들 (OS fd 아님)
+    Remote(Arc<dyn RandomRead>),
+}
+
+/// .gz 파일을 이어 보기 멤버로 연다.
+/// 이름 있는 빈 임시 파일을 만들어 두고, 소스 fd와 쓰기 fd는 실제 해제
+/// (ConcatDoc::build 안의 GzWriter::open_lazy) 시점에만 연다.
+/// 반환된 임시 경로는 호출 측이 문서 수명 동안 유지하다가 삭제해야 한다.
+pub fn open_gzip_lazy(path: &Path) -> Result<(LogFile, GzMemberSource, PathBuf)> {
+    // 존재·읽기 가능 여부만 여기서 확인해 "못 여는 파일"을 즉시 보고한다
+    File::open(path)?;
+    let (log_file, temp_path) = temp_sink_lazy()?;
+    Ok((
+        log_file,
+        GzMemberSource::Local(path.to_path_buf()),
+        temp_path,
+    ))
+}
+
 /// 원격(또는 임의의) 랜덤 액세스 소스의 gzip을 순차적으로 읽어 해제한다.
 /// 로컬 .gz와 동일하게 임시 파일에 해제한 뒤 "점점 커지는 파일"로 인덱싱한다.
 /// 반환된 LogFile은 길이 0으로 시작하며 GzWriter::run 안의 refresh()로 커진다.
@@ -223,6 +277,14 @@ pub fn open_gzip_remote(r: Arc<dyn RandomRead>) -> Result<(LogFile, GzWriter)> {
             temp_path: sink.temp_path,
         },
     ))
+}
+
+/// 원격 랜덤 액세스 소스의 gzip을 이어 보기 멤버로 연다.
+/// open_gzip_lazy와 같은 방식으로 이름 있는 임시 파일과 지연 소스를 쓰며,
+/// 임시 쓰기 fd만 해제 시점으로 미룬다 (원격 핸들은 프로토콜 핸들이라 유지).
+pub fn open_gzip_remote_lazy(r: Arc<dyn RandomRead>) -> Result<(LogFile, GzMemberSource, PathBuf)> {
+    let (log_file, temp_path) = temp_sink_lazy()?;
+    Ok((log_file, GzMemberSource::Remote(r), temp_path))
 }
 
 /// temp_dir()/riffle-gz/ 안에 남은 임시 파일을 삭제한다. 오류는 무시한다.
@@ -269,6 +331,39 @@ fn decode_error(e: io::Error) -> Error {
 }
 
 impl GzWriter {
+    /// 이어 보기 멤버용 지연 생성자: 해제 소스와 임시 파일의 fd를 지금만 연다.
+    /// temp_path는 temp_sink_lazy가 미리 만들어 둔 빈 파일이어야 한다.
+    /// 실패(소스를 못 열거나 임시 파일을 못 쓸 때)하면 Err를 반환한다.
+    pub fn open_lazy(source: GzMemberSource, temp_path: &Path) -> Result<GzWriter> {
+        let write_file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(temp_path)?;
+        let (compressed_total, inner): (u64, Box<dyn Read + Send>) = match source {
+            GzMemberSource::Local(path) => {
+                let src = File::open(&path)?;
+                (src.metadata()?.len(), Box::new(src))
+            }
+            GzMemberSource::Remote(r) => (r.stat_len()?, Box::new(RemoteReader::new(r))),
+        };
+        let compressed_read = Arc::new(AtomicU64::new(0));
+        let counted = ByteCounter {
+            inner,
+            count: Arc::clone(&compressed_read),
+        };
+        let decoder = MultiGzDecoder::new(BufReader::with_capacity(IO_BUF_SIZE, counted));
+        let out = BufWriter::with_capacity(IO_BUF_SIZE, write_file);
+        Ok(GzWriter {
+            decoder,
+            out,
+            compressed_total,
+            compressed_read,
+            decompressed: 0,
+            #[cfg(test)]
+            temp_path: temp_path.to_path_buf(),
+        })
+    }
+
     /// 블로킹. gzip을 해제하며 임시 파일에 쓰고, 일정 간격(16MB 또는 100ms)마다
     /// flush 후 file.refresh()로 인덱스를 늘리고 on_progress를 호출한다.
     /// 끝나면 done=true로 한 번 더 호출한다.

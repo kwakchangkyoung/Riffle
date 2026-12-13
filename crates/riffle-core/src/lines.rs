@@ -258,6 +258,13 @@ impl LogFile {
         Ok(Self::from_source(Source::open(path)?))
     }
 
+    /// fd를 유지하지 않는 지연 소스로 로그 파일을 연다 (이어 보기 멤버용).
+    /// 멤버 수가 수만 개인 concat에서 사용하며, 모든 읽기는 경로로 다시 연다.
+    /// 인덱싱은 시작하지 않는다.
+    pub fn open_lazy(path: &Path) -> Result<LogFile> {
+        Ok(Self::from_source(Source::open_lazy(path)?))
+    }
+
     /// 원격(또는 임의의) 랜덤 액세스 소스로 LogFile을 연다.
     /// 초기 길이는 stat_len()으로 조회한다 (네트워크 호출 가능).
     /// 인덱싱은 시작하지 않으며, 이후 refresh()가 stat_len 증가분만 Appended로

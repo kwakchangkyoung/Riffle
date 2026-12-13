@@ -13,6 +13,8 @@ pub enum Error {
     TooLarge { limit: u64 },
     #[error("에이전트 인덱스 채택 실패: {0}")]
     IndexAdopt(String),
+    #[error("glob 패턴 오류: {0}")]
+    Glob(String),
 }
 
 /// Riffle 코어 Result 타입 별칭

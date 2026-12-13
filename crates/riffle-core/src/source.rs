@@ -28,6 +28,9 @@ enum SourceInner {
     Local(LocalSource),
     /// 원격(또는 임의의) 랜덤 액세스 소스
     Remote(Arc<dyn RandomRead>),
+    /// 파일 디스크립터를 유지하지 않고 읽을 때마다 여는 로컬 경로 소스.
+    /// 멤버가 수만 개가 될 수 있는 이어 보기(concat) 전용이다.
+    Lazy(PathBuf),
 }
 
 /// 로컬 파일 소스의 내부 상태.
@@ -82,6 +85,17 @@ impl Source {
         })
     }
 
+    /// fd를 유지하지 않는 지연 로컬 소스를 만든다 (이어 보기 멤버용).
+    /// 멤버 수만큼 fd를 잡아 둘 수 없는 대량 concat에서 사용하며,
+    /// 모든 읽기는 경로로 파일을 다시 열어 수행한다.
+    pub fn open_lazy(path: &Path) -> Result<Source> {
+        let len = std::fs::metadata(path)?.len();
+        Ok(Source {
+            inner: SourceInner::Lazy(path.to_path_buf()),
+            len: AtomicU64::new(len),
+        })
+    }
+
     /// 원격(또는 임의의) 랜덤 액세스 소스를 만든다.
     /// 초기 길이는 stat_len()으로 조회한다 (네트워크 호출 가능).
     /// 이후 refresh()는 stat_len 증가분만 Appended로 반영하고,
@@ -98,7 +112,7 @@ impl Source {
     pub(crate) fn kind(&self) -> SourceKind {
         match &self.inner {
             SourceInner::Local(local) if local.path.is_some() => SourceKind::LocalPath,
-            SourceInner::Local(_) => SourceKind::LocalAnonymous,
+            SourceInner::Local(_) | SourceInner::Lazy(_) => SourceKind::LocalAnonymous,
             SourceInner::Remote(_) => SourceKind::Remote,
         }
     }
@@ -107,7 +121,7 @@ impl Source {
     pub(crate) fn uri(&self) -> Option<String> {
         match &self.inner {
             SourceInner::Remote(r) => Some(r.uri()),
-            SourceInner::Local(_) => None,
+            SourceInner::Local(_) | SourceInner::Lazy(_) => None,
         }
     }
 
@@ -157,12 +171,25 @@ impl Source {
     /// EOF(외부 truncate 포함)에서는 요청보다 적게 읽힌다.
     /// 원격 소스의 짧은 읽기는 buf가 찰 때까지 반복 호출해 메운다.
     pub(crate) fn read_at_raw(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        // 지연 소스는 fd를 유지하지 않으므로 읽을 때마다 파일을 다시 연다.
+        // 호출당 열기 한 번이며 닫기는 이 함수를 벗어날 때 자동으로 된다.
+        let lazy_file;
+        let local_file = match &self.inner {
+            SourceInner::Lazy(path) => {
+                lazy_file = File::open(path)?;
+                Some(&lazy_file)
+            }
+            _ => None,
+        };
         let mut read = 0;
         while read < buf.len() {
             let n = match &self.inner {
                 SourceInner::Local(local) => {
                     local.file.read_at(&mut buf[read..], offset + read as u64)?
                 }
+                SourceInner::Lazy(_) => local_file
+                    .expect("lazy 파일은 위에서 연다")
+                    .read_at(&mut buf[read..], offset + read as u64)?,
                 SourceInner::Remote(remote) => {
                     remote.read_at(&mut buf[read..], offset + read as u64)?
                 }
@@ -178,14 +205,12 @@ impl Source {
     /// 수정 시각(unix 초)을 반환한다. 로컬 파일만 지원한다
     /// (syslog처럼 연도가 없는 타임스탬프의 기본 연도 계산용).
     pub(crate) fn mtime_secs(&self) -> Option<u64> {
-        let SourceInner::Local(local) = &self.inner else {
-            return None;
+        let meta = match &self.inner {
+            SourceInner::Local(local) => local.file.metadata().ok()?,
+            SourceInner::Lazy(path) => std::fs::metadata(path).ok()?,
+            SourceInner::Remote(_) => return None,
         };
-        local
-            .file
-            .metadata()
-            .ok()?
-            .modified()
+        meta.modified()
             .ok()?
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -197,6 +222,7 @@ impl Source {
     pub(crate) fn file_len(&self) -> Result<u64> {
         match &self.inner {
             SourceInner::Local(local) => Ok(local.file.metadata()?.len()),
+            SourceInner::Lazy(path) => Ok(std::fs::metadata(path)?.len()),
             SourceInner::Remote(remote) => Ok(remote.stat_len()?),
         }
     }

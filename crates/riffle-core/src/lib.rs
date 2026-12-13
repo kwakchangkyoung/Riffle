@@ -1,3 +1,4 @@
+pub mod concat;
 pub mod error;
 pub mod filter;
 pub mod fingerprint;
@@ -16,12 +17,16 @@ pub mod timestamp;
 #[cfg(test)]
 mod tests;
 
+pub use concat::{
+    ConcatDoc, ConcatLine, ConcatMember, ConcatProgress, MAX_CONCAT_MEMBERS, combine_overviews,
+    expand_glob,
+};
 pub use error::{Error, Result};
 pub use filter::{Combine, FilterRule, FilterSet, FilterSpec, Level, RuleKind, line_level};
 pub use fingerprint::{HEAD_FINGERPRINT_BYTES, head_fingerprint};
 pub use gz::{
     DecompressProgress, GzWriter, cleanup_temp_dir, is_gzip, is_gzip_reader, open_gzip,
-    open_gzip_remote,
+    open_gzip_lazy, open_gzip_remote, open_gzip_remote_lazy,
 };
 pub use index::{CHECKPOINT_INTERVAL, IndexProgress, LineIndex};
 pub use lines::{Line, LogFile, MAX_DISPLAY_BYTES, RefreshOutcome};

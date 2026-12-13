@@ -12,7 +12,7 @@ use riffle_remote::AgentSession;
 use serde::Serialize;
 use tauri::ipc::Channel;
 
-use crate::state::{AppState, OverviewJob};
+use crate::state::{AppState, Doc, OverviewJob};
 
 /// 개요 스캔 진행 이벤트 (프론트 OverviewEvent 와 1:1)
 #[derive(Debug, Clone, Serialize)]
@@ -76,14 +76,28 @@ pub async fn start_overview(
     local_offset_minutes: i32,
     on_event: Channel<OverviewEvent>,
 ) -> Result<(), String> {
+    let doc = state.get_doc(id)?;
     // 병합 문서는 단일 파일 전용 스캔이라 지원하지 않는다
-    let file = state.get_file(id)?;
-    let agent = state.get_agent(id);
+    if let Doc::Merge(_) = doc {
+        return Err("병합 파일은 개요 스캔을 지원하지 않습니다.".to_string());
+    }
     // 파일이 이미 닫혔으면 Err — 스레드를 띄우지 않는다
     let job = state.insert_overview(id)?;
-    std::thread::spawn(move || {
-        run_overview(file, agent, local_offset_minutes, job, on_event);
-    });
+    match doc {
+        Doc::File(file) => {
+            let agent = state.get_agent(id);
+            std::thread::spawn(move || {
+                run_overview(file, agent, local_offset_minutes, job, on_event);
+            });
+        }
+        Doc::Concat(c) => {
+            // 멤버별 compute_overview를 합쳐 이어 보기 전체 개요를 만든다
+            std::thread::spawn(move || {
+                crate::concat::run_concat_overview(c, local_offset_minutes, job, on_event);
+            });
+        }
+        Doc::Merge(_) => unreachable!(),
+    }
     Ok(())
 }
 

@@ -83,8 +83,8 @@ pub struct LineDto {
     /// 컬럼 뷰용 분할 값. with_fields=true이고 파일 형식이 plain이 아닐 때만 채운다.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
-    /// 병합 뷰에서 원본 순번 (병합 파일이 아니면 null)
-    pub source: Option<u16>,
+    /// 병합·이어 보기 뷰에서 원본(멤버) 순번 (단일 파일이면 null)
+    pub source: Option<u32>,
     /// 병합 뷰에서 원본 줄 번호 (0-based, 병합 파일이 아니면 null)
     pub source_line: Option<u64>,
 }
@@ -827,10 +827,10 @@ pub async fn get_lines(
     with_fields: Option<bool>,
 ) -> Result<Vec<LineDto>, String> {
     let doc = state.get_doc(id)?;
-    // 컬럼 캐시는 단일 파일만 가진다 (병합 문서는 컬럼 미지원)
+    // 컬럼 캐시는 단일 파일만 가진다 (병합·이어 보기 문서는 컬럼 미지원)
     let columns_cache = match &doc {
         Doc::File(_) => Some(state.get_columns_handle(id)?.1),
-        Doc::Merge(_) => None,
+        Doc::Merge(_) | Doc::Concat(_) => None,
     };
     let clamped_count = clamp_get_lines_count(count);
     // 컬럼 분할 요청이거나 spec에 필드 규칙이 있으면 컬럼 정보가 필요하다
@@ -875,6 +875,17 @@ pub async fn get_lines(
                     highlight_filter.as_ref(),
                 )
             }
+            Doc::Concat(c) => {
+                // 전체 줄 번호 → 멤버 줄로 해석해 읽는다 (no는 전체 위치)
+                let positions: Vec<u64> = (start..start + clamped_count as u64).collect();
+                let highlight_filter = compile_filter_set(spec.as_ref(), None);
+                crate::concat::read_concat_positions(
+                    &c.doc,
+                    &positions,
+                    matcher.as_ref(),
+                    highlight_filter.as_ref(),
+                )
+            }
         }
     })
     .await
@@ -901,7 +912,7 @@ pub async fn get_filtered_lines(
     let doc = state.get_doc(id)?;
     let columns_cache = match &doc {
         Doc::File(_) => Some(state.get_columns_handle(id)?.1),
-        Doc::Merge(_) => None,
+        Doc::Merge(_) | Doc::Concat(_) => None,
     };
     let search = state.get_search(search_id)?;
     if search.file_id != id {
@@ -963,6 +974,16 @@ pub async fn get_filtered_lines(
                     highlight_filter.as_ref(),
                 )
             }
+            Doc::Concat(c) => {
+                // 검색 결과는 전체 줄 번호 — 멤버 줄로 해석해 읽는다
+                let highlight_filter = compile_filter_set(spec.as_ref(), None);
+                crate::concat::read_concat_positions(
+                    &c.doc,
+                    &line_nos,
+                    matcher.as_ref(),
+                    highlight_filter.as_ref(),
+                )
+            }
         }
     })
     .await
@@ -989,7 +1010,7 @@ pub async fn get_filter_lines(
     let doc = state.get_doc(id)?;
     let columns_cache = match &doc {
         Doc::File(_) => Some(state.get_columns_handle(id)?.1),
-        Doc::Merge(_) => None,
+        Doc::Merge(_) | Doc::Concat(_) => None,
     };
     let filter = state.get_filter(filter_id)?;
     if filter.file_id != id {
@@ -1052,6 +1073,16 @@ pub async fn get_filter_lines(
                     highlight_filter.as_ref(),
                 )
             }
+            Doc::Concat(c) => {
+                // 필터 결과는 전체 줄 번호 — 멤버 줄로 해석해 읽는다
+                let highlight_filter = compile_filter_set(spec.as_ref(), None);
+                crate::concat::read_concat_positions(
+                    &c.doc,
+                    &line_nos,
+                    matcher.as_ref(),
+                    highlight_filter.as_ref(),
+                )
+            }
         }
     })
     .await
@@ -1105,6 +1136,10 @@ pub async fn copy_lines(
                 // 병합 위치 범위를 원본 줄로 해석해 원본 순서대로 복사한다
                 crate::merge::read_merged_text_range(&m.index, start, end, MAX_COPY_BYTES)?
             }
+            Doc::Concat(c) => {
+                // 전체 줄 범위를 멤버 줄로 해석해 순서대로 복사한다
+                crate::concat::read_concat_text_range(&c.doc, start, end, MAX_COPY_BYTES)?
+            }
         };
         clipboard_app
             .clipboard()
@@ -1138,6 +1173,9 @@ pub async fn get_full_line(
     tauri::async_runtime::spawn_blocking(move || {
         if let Doc::Merge(m) = &doc {
             return crate::merge::get_merged_full_line(m, no);
+        }
+        if let Doc::Concat(c) = &doc {
+            return crate::concat::get_concat_full_line(c, no);
         }
         let Doc::File(file) = &doc else {
             unreachable!()
@@ -1273,6 +1311,12 @@ pub async fn start_filter(
             // 각 원본에 filter_scan을 돌리고 병합 위치 LineSet을 채운다
             std::thread::spawn(move || {
                 crate::merge::run_merge_filter_scan(m, filter_state, on_event);
+            });
+        }
+        Doc::Concat(c) => {
+            // 각 멤버에 filter_scan을 돌리고 전체 줄 번호 LineSet을 채운다
+            std::thread::spawn(move || {
+                crate::concat::run_concat_filter_scan(c, filter_state, on_event);
             });
         }
     }
@@ -1526,6 +1570,13 @@ pub async fn search(
     if let Doc::Merge(m) = doc {
         std::thread::spawn(move || {
             crate::merge::run_merge_search(m, matcher, filter_set, search_state, on_event);
+        });
+        return Ok(search_id);
+    }
+    // 이어 보기 문서: 각 멤버에 검색을 위임하고 결과를 전체 줄 번호로 변환한다
+    if let Doc::Concat(c) = doc {
+        std::thread::spawn(move || {
+            crate::concat::run_concat_search(c, matcher, filter_set, search_state, on_event);
         });
         return Ok(search_id);
     }

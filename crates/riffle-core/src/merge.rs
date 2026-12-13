@@ -1033,4 +1033,39 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn merge_many_sources_order() {
+        // 소스 50개(u16 범위)를 시간순으로 병합해 순서를 검증한다.
+        // 각 소스 i는 ts = 1000*i, 1000*i+50000, 1000*i+100000 ... 한 줄씩 가진다.
+        let n = 50;
+        let mut tmps = Vec::new();
+        let mut files = Vec::new();
+        for i in 0..n {
+            let mut content = String::new();
+            for k in 0..4 {
+                let ms = 1_794_400_000_000i64 + (k * n + i) as i64 * 1000;
+                let (sec, sub) = (ms / 1000, ms % 1000);
+                content.push_str(&format!(
+                    "2026-11-12T00:{:02}:{:02}.{:03}Z s{}_{}\n",
+                    (sec % 3600) / 60,
+                    sec % 60,
+                    sub,
+                    i,
+                    k
+                ));
+            }
+            let (t, f) = open_indexed(&format!("many_{i}"), &content);
+            tmps.push(t);
+            files.push(f);
+        }
+
+        let index = MergeIndex::new(files.clone(), ctx());
+        index
+            .build(&AtomicBool::new(false), &mut |_| {})
+            .expect("병합 실패");
+        assert_eq!(index.line_count(), 200);
+        assert_eq!(index.verify_order().expect("순서 검증 실패"), 0);
+        assert_full_match(&index, &naive_merge(&files, &ctx()));
+    }
 }

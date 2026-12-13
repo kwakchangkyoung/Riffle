@@ -285,7 +285,10 @@ where
         return Ok(());
     }
     let Some(file) = open_file.doc.as_file().cloned() else {
-        return Err("병합 파일은 tail 모드를 지원하지 않습니다".to_string());
+        return Err(format!(
+            "{}은 tail 모드를 지원하지 않습니다",
+            open_file.doc.kind_name()
+        ));
     };
     // 원격(sftp://) 파일은 notify 대신 1초 폴링으로 refresh한다
     let is_remote = open_file

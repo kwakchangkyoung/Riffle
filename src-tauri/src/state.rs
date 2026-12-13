@@ -20,7 +20,7 @@ pub struct TailHandle {
     pub thread: JoinHandle<()>,
 }
 
-/// 열려 있는 문서의 종류: 단일 로그 파일 또는 여러 파일의 시간순 병합 뷰
+/// 열려 있는 문서의 종류: 단일 로그 파일, 시간순 병합 뷰, 순서대로 이어 붙인 이어 보기 뷰
 #[derive(Clone)]
 pub enum Doc {
     /// 단일 로그 파일
@@ -28,14 +28,25 @@ pub enum Doc {
     /// 병합 뷰. 희소 병합 인덱스가 원본 LogFile들을 Arc로 계속 보유하므로
     /// 원본 탭이 닫혀도 병합 탭은 동작한다.
     Merge(Arc<MergeDoc>),
+    /// 이어 보기 뷰. 코어 ConcatDoc이 멤버 LogFile들을 Arc로 보유한다.
+    Concat(Arc<ConcatDoc>),
 }
 
 impl Doc {
-    /// 단일 파일 문서면 LogFile을 반환한다 (병합 문서면 None).
+    /// 단일 파일 문서면 LogFile을 반환한다 (병합·이어 보기 문서면 None).
     pub fn as_file(&self) -> Option<&Arc<LogFile>> {
         match self {
             Doc::File(f) => Some(f),
-            Doc::Merge(_) => None,
+            Doc::Merge(_) | Doc::Concat(_) => None,
+        }
+    }
+
+    /// 오류 메시지용 문서 종류 이름을 반환한다.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Doc::File(_) => "단일 파일",
+            Doc::Merge(_) => "병합 파일",
+            Doc::Concat(_) => "이어 보기 파일",
         }
     }
 }
@@ -46,6 +57,20 @@ pub struct MergeDoc {
     pub index: MergeIndex,
     /// 원본별 표시 경로 (merge_sources 응답용, open_merge 시점 스냅샷)
     pub source_paths: Vec<String>,
+}
+
+/// 이어 보기 문서: 코어 ConcatDoc과 멤버 표시 정보 스냅샷
+pub struct ConcatDoc {
+    /// 이어 보기 가상 문서 (멤버 Arc<LogFile> 보유)
+    pub doc: riffle_core::ConcatDoc,
+    /// 멤버별 표시 경로 (concat_member_paths 응답용, open_concat 시점 스냅샷)
+    pub member_paths: Vec<String>,
+    /// 멤버별 표시 이름 (마지막 경로 세그먼트)
+    pub member_display_names: Vec<String>,
+    /// 멤버별 크기 스냅샷 (gz는 압축 크기)
+    pub member_sizes: Vec<u64>,
+    /// 닫을 때 remote_pool.release할 호스트 목록 (sftp 멤버마다 하나씩)
+    pub remote_hosts: Vec<String>,
 }
 
 /// 열려 있는 단일 로그 파일의 상태 정보
@@ -297,6 +322,27 @@ impl AppState {
         id
     }
 
+    /// 새 이어 보기 문서를 상태에 등록하고 고유 ID를 반환한다.
+    /// 코어 ConcatDoc이 멤버 LogFile을 Arc로 보유하므로 원본 파일이
+    /// 이동·삭제돼도 열려 있는 동안은 읽을 수 있다.
+    pub fn insert_concat(&self, concat: ConcatDoc, cancel: Arc<AtomicBool>) -> u32 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+        files.insert(
+            id,
+            OpenFile {
+                doc: Doc::Concat(Arc::new(concat)),
+                cancel,
+                path: PathBuf::from(format!("concat://{id}")),
+                tail: None,
+                compressed: false,
+                columns: Arc::new(Mutex::new(None)),
+                agent: None,
+            },
+        );
+        id
+    }
+
     /// ID에 해당하는 문서 핸들을 조회한다 (단일 파일과 병합 뷰 모두).
     pub fn get_doc(&self, id: u32) -> Result<Doc, String> {
         let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
@@ -306,21 +352,36 @@ impl AppState {
             .ok_or_else(|| format!("ID {}에 해당하는 열린 파일을 찾을 수 없습니다.", id))
     }
 
-    /// ID에 해당하는 병합 문서를 조회한다. 없거나 단일 파일이면 Err.
+    /// ID에 해당하는 병합 문서를 조회한다. 없거나 병합 문서가 아니면 Err.
     pub fn get_merge(&self, id: u32) -> Result<Arc<MergeDoc>, String> {
         match self.get_doc(id)? {
             Doc::Merge(m) => Ok(m),
-            Doc::File(_) => Err(format!("ID {id}는 병합 파일이 아닙니다.")),
+            other => Err(format!(
+                "ID {id}는 병합 파일이 아닙니다 ({}).",
+                other.kind_name()
+            )),
         }
     }
 
-    /// ID에 해당하는 파일 핸들을 조회한다. 병합 문서에는 단일 파일 전용
-    /// 동작(tail, 북마크 등)을 적용할 수 없으므로 Err를 반환한다.
+    /// ID에 해당하는 이어 보기 문서를 조회한다. 없거나 이어 보기 문서가 아니면 Err.
+    pub fn get_concat(&self, id: u32) -> Result<Arc<ConcatDoc>, String> {
+        match self.get_doc(id)? {
+            Doc::Concat(c) => Ok(c),
+            other => Err(format!(
+                "ID {id}는 이어 보기 파일이 아닙니다 ({}).",
+                other.kind_name()
+            )),
+        }
+    }
+
+    /// ID에 해당하는 파일 핸들을 조회한다. 병합·이어 보기 문서에는 단일 파일
+    /// 전용 동작(tail, 북마크 등)을 적용할 수 없으므로 Err를 반환한다.
     pub fn get_file(&self, id: u32) -> Result<Arc<LogFile>, String> {
         match self.get_doc(id)? {
             Doc::File(f) => Ok(f),
-            Doc::Merge(_) => Err(format!(
-                "ID {id}는 병합 파일이라 이 동작을 지원하지 않습니다."
+            other => Err(format!(
+                "ID {id}는 {}라 이 동작을 지원하지 않습니다.",
+                other.kind_name()
             )),
         }
     }
@@ -337,14 +398,15 @@ impl AppState {
         match open_file.doc.as_file() {
             Some(f) => Ok((f.clone(), open_file.path.to_string_lossy().into_owned())),
             None => Err(format!(
-                "ID {id}는 병합 파일이라 이 동작을 지원하지 않습니다."
+                "ID {id}는 {}라 이 동작을 지원하지 않습니다.",
+                open_file.doc.kind_name()
             )),
         }
     }
 
     /// ID에 해당하는 파일 핸들과 컬럼 캐시를 함께 반환한다.
     /// spawn_blocking 안에서 detect_columns_cached로 감지할 때 사용한다.
-    /// 병합 문서는 컬럼 감지를 지원하지 않으므로 Err를 반환한다.
+    /// 병합·이어 보기 문서는 컬럼 감지를 지원하지 않으므로 Err를 반환한다.
     pub fn get_columns_handle(&self, id: u32) -> Result<(Arc<LogFile>, ColumnsCache), String> {
         let files = self.files.lock().unwrap_or_else(|p| p.into_inner());
         let open_file = files
@@ -353,7 +415,8 @@ impl AppState {
         match open_file.doc.as_file() {
             Some(f) => Ok((f.clone(), open_file.columns.clone())),
             None => Err(format!(
-                "ID {id}는 병합 파일이라 이 동작을 지원하지 않습니다."
+                "ID {id}는 {}라 이 동작을 지원하지 않습니다.",
+                open_file.doc.kind_name()
             )),
         }
     }
@@ -362,16 +425,24 @@ impl AppState {
     /// 해당 파일에 연결된 모든 검색 세션도 취소하고 제거한다.
     pub fn close_file(&self, id: u32) {
         // 1. 파일 닫기, 인덱싱 취소, tail 핸들 회수 (join은 lock 밖에서 수행)
-        let (tail_handle, remote_host) = {
+        let (tail_handle, remote_hosts) = {
             let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
             let mut tail = None;
-            let mut remote_host = None;
+            let mut remote_hosts = Vec::new();
             if let Some(open_file) = files.remove(&id) {
                 open_file.cancel.store(true, Ordering::Relaxed);
-                remote_host = crate::remote::remote_host_of_path(&open_file.path);
+                match &open_file.doc {
+                    // 이어 보기는 멤버마다 잡은 호스트 참조를 모두 돌려준다
+                    Doc::Concat(c) => remote_hosts = c.remote_hosts.clone(),
+                    _ => {
+                        if let Some(host) = crate::remote::remote_host_of_path(&open_file.path) {
+                            remote_hosts.push(host);
+                        }
+                    }
+                }
                 tail = open_file.tail;
             }
-            (tail, remote_host)
+            (tail, remote_hosts)
         };
         if let Some(handle) = tail_handle {
             handle.stop.store(true, Ordering::Relaxed);
@@ -379,8 +450,8 @@ impl AppState {
             let _ = handle.thread.join();
         }
 
-        // 원격(sftp://) 파일이면 SFTP 연결의 참조를 반환한다
-        if let Some(host) = remote_host {
+        // 원격(sftp://) 멤버가 잡은 SFTP 연결 참조를 모두 반환한다
+        for host in remote_hosts {
             self.remote_pool.release(&host);
         }
 

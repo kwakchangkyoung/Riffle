@@ -47,6 +47,9 @@ fn print_usage() {
     eprintln!("    copy <start> <end>   [start, end] 줄 범위 원문을 stdout으로 출력 (0-based)");
     eprintln!("    overview             개요 스캔: ERROR/WARN 합계, 시간 범위, 상위 막대 출력");
     eprintln!("    cli merge <파일>...  여러 파일을 타임스탬프 기준으로 병합한 뷰 통계 출력");
+    eprintln!(
+        "    cli concat <파일>...  여러 파일을 순서대로 이어 붙인 가상 문서 통계 출력 [--search Q]"
+    );
     eprintln!("                       옵션: --search Q (병합 뷰 기준 검색 결과 수)");
 }
 
@@ -60,6 +63,11 @@ fn main() {
     // merge는 첫 인자가 파일 경로가 아니라 서브커맨드다: cli merge <file>... [--search Q]
     if args[1].as_str() == "merge" {
         run_merge(&args[2..]);
+        return;
+    }
+    // concat도 마찬가지로 서브커맨드다: cli concat <file>... [--search Q]
+    if args[1].as_str() == "concat" {
+        run_concat(&args[2..]);
         return;
     }
 
@@ -1023,6 +1031,146 @@ fn run_merge(args: &[String]) {
         violations,
         verify_elapsed.as_secs_f64()
     );
+    println!(
+        "최대 RSS: {:.1} MB",
+        rss_peak_kb.load(Ordering::Relaxed) as f64 / 1024.0
+    );
+}
+
+/// concat 서브커맨드: 여러 로그 파일을 순서대로 이어 붙인 가상 문서를 구축하고
+/// 통계를 출력한다. 멤버 수, 전체 줄 수, 인덱싱 시간을 출력한다.
+/// --search Q를 주면 이어 보기 전체 기준 검색 매치 수도 출력한다.
+/// cli concat <file>... [--search Q]
+fn run_concat(args: &[String]) {
+    let mut paths = Vec::new();
+    let mut query: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--search" => {
+                i += 1;
+                let Some(q) = args.get(i) else {
+                    eprintln!("오류: --search에는 query 인자가 필요합니다.");
+                    process::exit(1);
+                };
+                query = Some(q.clone());
+            }
+            other if other.starts_with("--") => {
+                eprintln!("경고: 알 수 없는 옵션 '{}'", other);
+            }
+            p => paths.push(p.to_string()),
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        eprintln!("오류: concat에는 1개 이상의 파일이 필요합니다.");
+        print_usage();
+        process::exit(1);
+    }
+
+    let cancel = AtomicBool::new(false);
+    let (stop_sample, rss_peak_kb, sampler) = start_rss_sampler();
+
+    // 1. 멤버를 연다. 로컬 파일은 fd를 잡지 않는 지연 소스로, .gz는 이름 있는
+    // 임시 파일에 해제한 뒤 지연 소스로 읽는다 (수만 개 멤버에서도 fd 안정).
+    let members: Vec<riffle_core::ConcatMember> = paths
+        .iter()
+        .map(|p| {
+            let path = Path::new(p);
+            let gz = riffle_core::is_gzip(path).unwrap_or_else(|e| {
+                eprintln!("파일 열기 실패 ({}): {}", path.display(), e);
+                process::exit(1);
+            });
+            if gz {
+                let (file, source, temp_path) =
+                    riffle_core::open_gzip_lazy(path).unwrap_or_else(|e| {
+                        eprintln!("gzip 파일 열기 실패 ({}): {}", path.display(), e);
+                        process::exit(1);
+                    });
+                // 진행률·크기 표시는 디스크 실제 파일 크기(압축 크기)를 쓴다
+                let weight = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                riffle_core::ConcatMember {
+                    file: Arc::new(file),
+                    gz_source: Some(source),
+                    temp_path: Some(temp_path),
+                    weight,
+                }
+            } else {
+                let file = LogFile::open_lazy(path).unwrap_or_else(|e| {
+                    eprintln!("파일 열기 실패 ({}): {}", path.display(), e);
+                    process::exit(1);
+                });
+                let weight = file.source().len();
+                riffle_core::ConcatMember {
+                    file: Arc::new(file),
+                    gz_source: None,
+                    temp_path: None,
+                    weight,
+                }
+            }
+        })
+        .collect();
+
+    // 2. 이어 보기 인덱싱 (내부 작업자 풀이 멤버 단위로 병렬 처리)
+    let doc = riffle_core::ConcatDoc::new(members);
+    let t_index = Instant::now();
+    doc.build(&cancel, &mut |_| {}).unwrap_or_else(|e| {
+        eprintln!("이어 보기 인덱싱 오류: {}", e);
+        process::exit(1);
+    });
+    let index_elapsed = t_index.elapsed();
+
+    // 3. --search: 각 멤버를 검색하고 결과를 전체 줄 번호로 변환한다
+    if let Some(q) = &query {
+        let matcher = Matcher::new(q, SearchOptions::default()).unwrap_or_else(|e| {
+            eprintln!("검색어 오류: {}", e);
+            process::exit(1);
+        });
+        let t_search = Instant::now();
+        let mut per_member: Vec<Vec<u64>> = vec![Vec::new(); doc.member_count()];
+        for (m, f) in doc.members().iter().enumerate() {
+            riffle_core::search(
+                f,
+                &matcher,
+                &cancel,
+                &mut |batch| per_member[m].extend_from_slice(batch),
+                &mut |_| {},
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("멤버 {m} 검색 오류: {}", e);
+                process::exit(1);
+            });
+        }
+        let search_elapsed = t_search.elapsed();
+        let mapped = doc.map_positions(&per_member);
+        let sorted = mapped.windows(2).all(|w| w[0] < w[1]);
+        println!(
+            "이어 보기 검색 '{}': {}건 (검색 {:.2}s, 정렬: {})",
+            q,
+            mapped.len(),
+            search_elapsed.as_secs_f64(),
+            if sorted { "오름차순" } else { "비정렬" }
+        );
+    }
+
+    stop_sample.store(true, Ordering::Relaxed);
+    let _ = sampler.join();
+
+    let total_bytes: u64 = doc.members().iter().map(|f| f.source().len()).sum();
+    println!(
+        "멤버: {}개, 합계 {:.2} MB",
+        doc.member_count(),
+        total_bytes as f64 / 1_048_576.0
+    );
+    println!("전체 줄 수: {}", doc.line_count());
+    println!("인덱싱 시간: {:.2}s", index_elapsed.as_secs_f64());
+    let errors = doc.member_errors();
+    if !errors.is_empty() {
+        println!("멤버 오류: {}건", errors.len());
+        for (m, msg) in errors.iter().take(10) {
+            println!("    멤버 {m}: {msg}");
+        }
+    }
     println!(
         "최대 RSS: {:.1} MB",
         rss_peak_kb.load(Ordering::Relaxed) as f64 / 1024.0

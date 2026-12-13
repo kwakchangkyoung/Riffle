@@ -20,7 +20,7 @@ use crate::state::{AppState, MergeDoc, SearchState};
 
 /// 병합에 참여할 수 있는 원본 탭 수 범위
 pub const MIN_MERGE_SOURCES: usize = 2;
-pub const MAX_MERGE_SOURCES: usize = 8;
+pub const MAX_MERGE_SOURCES: usize = 256;
 
 /// 병합 원본 정보 DTO
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +69,7 @@ pub fn read_merged_lines(
         };
         let mut dto = LineDto::from(line);
         dto.no = positions[i];
-        dto.source = Some(ml.source);
+        dto.source = Some(ml.source as u32);
         dto.source_line = Some(ml.line);
         out.push(dto);
     }
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(lines.len(), 5);
 
         // 병합 순서: a1(1s) b1(2s) c1(3s) a2(4s) b2(5s)
-        let expected: [(u64, u16, u64, &str); 5] = [
+        let expected: [(u64, u32, u64, &str); 5] = [
             (0, 0, 0, "a1"),
             (1, 1, 0, "b1"),
             (2, 2, 0, "c1"),
