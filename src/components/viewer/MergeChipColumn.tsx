@@ -2,15 +2,17 @@ import React from "react";
 import type { Line } from "@/lib/ipc";
 import { s3DisplayPath } from "@/lib/remote";
 
-/** 병합 원본 칩 정보 (원본 순번 → 색·짧은 이름) */
+/** 병합 원본/이어 보기 멤버 칩 정보 (순번 → 색·짧은 이름) */
 export interface MergeChipInfo {
     index: number;
     /** 파일명 앞 12자 */
     name: string;
     /** #rrggbb 고정 색상 */
     color: string;
-    /** 원본 전체 경로 (툴팁용) */
+    /** 원본/멤버 전체 경로 (툴팁용) */
     path: string;
+    /** 멤버 경계선에 표시할 전체 이름 (없으면 name 사용) */
+    label?: string;
 }
 
 interface MergeChipColumnProps {
@@ -23,6 +25,8 @@ interface MergeChipColumnProps {
     cacheVersion: number; // 캐시 갱신 시 리렌더링 트리거
     sources: MergeChipInfo[]; // 원본 순번 → 칩 정보
     onJumpToSource?: (sourceIndex: number, sourceLine: number) => void;
+    /** 칩 툴팁 문구 생성 (미지정 시 병합 원본 이동 안내) */
+    makeTitle?: (src: MergeChipInfo, line: Line) => string;
 }
 
 /**
@@ -40,6 +44,7 @@ export const MergeChipColumn: React.FC<MergeChipColumnProps> = React.memo(
         getLine,
         sources,
         onJumpToSource,
+        makeTitle,
     }) => {
         // 칩 폭 고정: 짧은 이름(최대 12자) + 색 점 + 여백이 들어갈 폭
         const widthPx = Math.ceil(12 * fontSize * 0.62) + 26;
@@ -81,7 +86,11 @@ export const MergeChipColumn: React.FC<MergeChipColumnProps> = React.memo(
                                 fontSize: `${Math.max(9, fontSize - 3)}px`,
                                 lineHeight: `${rowHeight}px`,
                             }}
-                            title={`${s3DisplayPath(src.path, null)} — 클릭하면 이 원본 탭으로 이동`}
+                            title={
+                                makeTitle !== undefined && line !== undefined
+                                    ? makeTitle(src, line)
+                                    : `${s3DisplayPath(src.path, null)} — 클릭하면 이 원본 탭으로 이동`
+                            }
                         >
                             <span
                                 className="w-1.5 h-1.5 rounded-full shrink-0"

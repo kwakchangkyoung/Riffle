@@ -24,8 +24,10 @@ const LARGE_OBJECT_BYTES = 1024 * 1024 * 1024;
 const SKIP_CONFIRM_KEY = "riffle.s3SkipLargeConfirm";
 
 interface S3PanelProps {
-    /** 선택한 S3 객체들을 s3:// URI 목록으로 넘겨 탭으로 연다 */
+    /** 선택한 S3 객체들을 s3:// URI 목록으로 넘겨 각각 탭으로 연다 */
     onOpenPaths: (paths: string[]) => void;
+    /** 선택한 S3 객체들을 하나의 이어 보기 뷰로 연다 (URI는 이름순 정렬) */
+    onOpenConcatPaths: (paths: string[]) => void;
     onClose: () => void;
 }
 
@@ -109,7 +111,11 @@ interface ConnFormState {
  * AWS 기본 자격 증명 체인(또는 선택한 프로필), 또는 저장된 액세스 키 연결로
  * 버킷과 접두사를 탐색해 s3:// URI로 객체를 연다. 읽기 전용 API만 사용한다.
  */
-export const S3Panel: React.FC<S3PanelProps> = ({ onOpenPaths, onClose }) => {
+export const S3Panel: React.FC<S3PanelProps> = ({
+    onOpenPaths,
+    onOpenConcatPaths,
+    onClose,
+}) => {
     const [profiles, setProfiles] = useState<string[]>([]);
     // null = 기본 자격 증명 체인
     const [profile, setProfile] = useState<string | null>(null);
@@ -135,11 +141,12 @@ export const S3Panel: React.FC<S3PanelProps> = ({ onOpenPaths, onClose }) => {
     const [prefix, setPrefix] = useState("");
     const [loading, setLoading] = useState(false);
 
-    // 1GB 이상 객체 열기 확인 창 상태
+    // 1GB 이상 객체 열기 확인 창 상태 (concat이면 이어 보기로, 아니면 개별 탭으로 연다)
     const [confirm, setConfirm] = useState<{
         uris: string[];
         count: number;
         totalBytes: number;
+        concat: boolean;
     } | null>(null);
     const [dontAskAgain, setDontAskAgain] = useState(false);
 
@@ -504,17 +511,19 @@ export const S3Panel: React.FC<S3PanelProps> = ({ onOpenPaths, onClose }) => {
         });
     }, []);
 
-    // 객체 열기. 1GB 이상 객체가 포함되고 "다시 묻지 않기"가 꺼져 있으면
-    // 데이터 전송 요금 확인 창을 먼저 표시한다.
+    // 객체 열기 공용 경로. 1GB 이상 객체가 포함되고 "다시 묻지 않기"가 꺼져 있으면
+    // 데이터 전송 요금 확인 창을 먼저 표시한다 (총합 기준 한 번만).
     // entries 는 RemoteFileList 가 넘기는 현재 목록 항목이다.
-    const openObjects = useCallback(
-        (names: string[], entries: S3Entry[]) => {
+    const openObjectsImpl = useCallback(
+        (names: string[], entries: S3Entry[], concat: boolean) => {
             if (bucket === null || names.length === 0) return;
-            const uris = names.map((n) =>
+            let uris = names.map((n) =>
                 activeConnId !== null
                     ? s3ConnUriOf(activeConnId, bucket, `${prefix}${n}`)
                     : s3UriOf(bucket, `${prefix}${n}`),
             );
+            // 이어 보기는 멤버를 이름순(URI 순)으로 정렬한다
+            if (concat) uris = uris.sort();
             const objs = entries.filter(
                 (e) => !e.isDir && names.includes(e.name),
             );
@@ -524,13 +533,30 @@ export const S3Panel: React.FC<S3PanelProps> = ({ onOpenPaths, onClose }) => {
                     uris,
                     count: names.length,
                     totalBytes: objs.reduce((acc, e) => acc + e.size, 0),
+                    concat,
                 });
                 return;
             }
-            onOpenPaths(uris);
+            if (concat) {
+                onOpenConcatPaths(uris);
+            } else {
+                onOpenPaths(uris);
+            }
             onClose();
         },
-        [bucket, prefix, activeConnId, onOpenPaths, onClose],
+        [bucket, prefix, activeConnId, onOpenPaths, onOpenConcatPaths, onClose],
+    );
+
+    const openObjects = useCallback(
+        (names: string[], entries: S3Entry[]) =>
+            openObjectsImpl(names, entries, false),
+        [openObjectsImpl],
+    );
+
+    const openObjectsConcat = useCallback(
+        (names: string[], entries: S3Entry[]) =>
+            openObjectsImpl(names, entries, true),
+        [openObjectsImpl],
     );
 
     // 확인 창에서 "열기" 확정
@@ -543,10 +569,14 @@ export const S3Panel: React.FC<S3PanelProps> = ({ onOpenPaths, onClose }) => {
                 // 저장 실패는 무시한다
             }
         }
-        onOpenPaths(confirm.uris);
+        if (confirm.concat) {
+            onOpenConcatPaths(confirm.uris);
+        } else {
+            onOpenPaths(confirm.uris);
+        }
         setConfirm(null);
         onClose();
-    }, [confirm, dontAskAgain, onOpenPaths, onClose]);
+    }, [confirm, dontAskAgain, onOpenPaths, onOpenConcatPaths, onClose]);
 
     // 버킷 목록 조회 실패 시 재시도
     const handleRetry = useCallback(() => {
@@ -1133,6 +1163,7 @@ export const S3Panel: React.FC<S3PanelProps> = ({ onOpenPaths, onClose }) => {
                         loadPrefix(bucket, `${prefix}${name}/`)
                     }
                     onOpen={openObjects}
+                    onOpenConcat={openObjectsConcat}
                     onCancel={onClose}
                     emptyText="빈 폴더입니다"
                     itemName="객체"

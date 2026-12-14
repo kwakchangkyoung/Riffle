@@ -18,6 +18,7 @@ use riffle_core::{
 };
 use riffle_remote::{RemoteUri, S3Auth, S3Uri};
 use serde::Serialize;
+use tauri::Manager;
 use tauri::ipc::Channel;
 
 use crate::commands::{FullLine, LineDto, MAX_FULL_LINE_BYTES, SearchEvent};
@@ -42,7 +43,6 @@ pub struct ConcatProgressDto {
     /// 모든 멤버 처리 완료 여부
     pub done: bool,
     /// 인덱싱 실패 등 오류 메시지 (그 전까지 내용은 유효)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// 멤버별 확정 줄 수 (완료 이벤트에만 채운다 — 멤버 lineCount 갱신용)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,6 +61,9 @@ pub struct ConcatMemberInfo {
     pub size: u64,
     /// 줄 수 — 열기 직후 0, 인덱싱 완료 이벤트의 memberLineCounts로 갱신한다
     pub line_count: u64,
+    /// 멤버의 시작 전체 줄 번호 — 앞 멤버가 모두 완료돼 누적 합이
+    /// 확정된 경우에만 Some (멤버 패널의 이동 대상)
+    pub start_line: Option<u64>,
 }
 
 /// open_concat 응답 DTO
@@ -411,7 +414,23 @@ fn open_concat_member(state: &AppState, path: &str) -> Result<OpenedConcatMember
 /// (빈 파일은 허용). 멤버 수 상한은 MAX_CONCAT_MEMBERS다.
 #[tauri::command]
 pub async fn open_concat(
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+    on_progress: Channel<ConcatProgressDto>,
+) -> Result<ConcatInfo, String> {
+    // 멤버 열기(파일 IO, 원격 풀의 block_on)는 비동기 런타임 안에서 하면 안 되므로
+    // 블로킹 스레드에서 수행하고 AppState는 AppHandle로 다시 얻는다
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        open_concat_blocking(st.inner(), paths, on_progress)
+    })
+    .await
+    .map_err(|e| format!("이어 보기 열기 비동기 태스크 실패: {e}"))?
+}
+
+/// open_concat 본체 (블로킹).
+fn open_concat_blocking(
+    state: &AppState,
     paths: Vec<String>,
     on_progress: Channel<ConcatProgressDto>,
 ) -> Result<ConcatInfo, String> {
@@ -430,7 +449,7 @@ pub async fn open_concat(
     let mut members = Vec::with_capacity(paths.len());
     let mut remote_hosts = Vec::new();
     for path in &paths {
-        match open_concat_member(&state, path) {
+        match open_concat_member(state, path) {
             Ok(opened) => {
                 remote_hosts.extend(opened.remote_hosts.iter().cloned());
                 members.push(opened);
@@ -457,6 +476,7 @@ pub async fn open_concat(
             display_name: display_name_of(path),
             size: opened.size,
             line_count: 0,
+            start_line: None,
         })
         .collect();
     let total_size: u64 = members.iter().map(|m| m.size).sum();
@@ -511,6 +531,7 @@ pub async fn concat_members(
             display_name: concat.member_display_names[m].clone(),
             size: concat.member_sizes[m],
             line_count: concat.doc.member_line_count(m),
+            start_line: concat.doc.member_start(m),
         })
         .collect())
 }

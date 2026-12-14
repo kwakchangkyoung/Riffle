@@ -200,6 +200,10 @@ interface LogViewportProps {
     columnView?: boolean; // 컬럼 뷰 모드 여부
     onFieldFilter?: (field: string, value: string, kind: RuleKind) => void; // 셀 우클릭 필드 필터 추가
     mergeSources?: MergeChipInfo[]; // 병합 뷰 원본 칩 정보 (비어 있지 않으면 원본 칩 열 표시)
+    /** 이어 보기: 멤버가 바뀌는 첫 줄 위에 경계선 + 멤버 이름 라벨을 표시 */
+    sourceBoundaries?: boolean;
+    /** 이어 보기: 멤버 칩 툴팁 문구 생성 (미지정 시 병합 원본 이동 안내) */
+    makeChipTitle?: (src: MergeChipInfo, line: Line) => string;
     onJumpToSource?: (sourceIndex: number, sourceLine: number) => void; // 병합 행/칩 → 원본 탭 이동
     syntaxEnabled?: boolean; // 구문 강조 토글 (레벨 배지·줄 레벨 배경·거터 막대도 함께 제어)
     highlightWord?: string | null; // 더블클릭으로 선택된 강조 단어 (탭별 상태)
@@ -241,6 +245,8 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
         columnView = false,
         onFieldFilter,
         mergeSources,
+        sourceBoundaries = false,
+        makeChipTitle,
         onJumpToSource,
         syntaxEnabled = true,
         highlightWord = null,
@@ -263,6 +269,10 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
 
         // 병합 뷰 여부: 원본 칩 정보가 있으면 원본 칩 열을 표시한다
         const mergeView = mergeSources !== undefined && mergeSources.length > 0;
+        // 거터가 원본 줄 번호(sourceLine)를 표시하는 병합 모드 여부.
+        // 이어 보기(sourceBoundaries)는 가상 문서의 전체 줄 번호를 그대로 쓰고
+        // JSON 펼침도 유지하므로 병합 거터 모드를 켜지 않는다.
+        const gutterMergeMode = mergeView && !sourceBoundaries;
 
         // 본문 영역(헤더 아래) 크기 관찰 — 컬럼 헤더 높이는 행 수 계산에서 제외된다
         useEffect(() => {
@@ -690,6 +700,18 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
                 columns.hasHeader &&
                 line?.no === 0;
 
+            // 이어 보기: 멤버가 바뀌는 첫 줄인지 확인 (위쪽 행의 멤버와 다르면 경계)
+            const memberBoundary =
+                sourceBoundaries &&
+                line?.source !== null &&
+                line?.source !== undefined &&
+                (index === 0 ||
+                    lineCache.getLine(index - 1)?.source !== line.source);
+            const boundarySrc =
+                memberBoundary && mergeSources !== undefined
+                    ? mergeSources[line.source ?? 0]
+                    : undefined;
+
             // 줄 단위 레벨 표시 (구문 강조 설정과 함께 켜지고 꺼진다)
             const lvl =
                 syntaxEnabled && line !== undefined
@@ -726,6 +748,10 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
                         }
                     }}
                     className={`flex font-mono select-text cursor-default ${
+                        memberBoundary
+                            ? "relative border-t border-zinc-300 dark:border-zinc-600"
+                            : ""
+                    } ${
                         colViewActive
                             ? "items-stretch"
                             : "items-center whitespace-pre px-2"
@@ -746,6 +772,25 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
                         fontSize: `${fontSize}px`,
                     }}
                 >
+                    {/* 이어 보기 멤버 경계 라벨 (하이라이트·선택 위에도 읽히도록 불투명 배지) */}
+                    {boundarySrc !== undefined && (
+                        <span
+                            className="absolute top-0 right-2 z-10 -translate-y-1/2 flex items-center gap-1 px-1.5 rounded border border-zinc-300 dark:border-zinc-600 bg-white dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 pointer-events-none max-w-[60%]"
+                            style={{
+                                fontSize: `${Math.max(9, fontSize - 3)}px`,
+                                lineHeight: 1.5,
+                            }}
+                            title={boundarySrc.path}
+                        >
+                            <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: boundarySrc.color }}
+                            />
+                            <span className="truncate">
+                                {boundarySrc.label ?? boundarySrc.name}
+                            </span>
+                        </span>
+                    )}
                     {colViewActive ? (
                         line === undefined && lineCache.isLineFailed(index) ? (
                             <span className="flex items-center px-2 text-zinc-400 dark:text-zinc-600 italic">
@@ -849,7 +894,7 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
                         onTruncatedClick={onTruncatedLineClick}
                         bookmarks={bookmarks}
                         onBookmarkToggle={onBookmarkToggle}
-                        mergeMode={mergeView}
+                        mergeMode={gutterMergeMode}
                         levelBars={syntaxEnabled}
                     />
 
@@ -865,6 +910,7 @@ export const LogViewport: React.FC<LogViewportProps> = React.memo(
                             cacheVersion={cacheVersion}
                             sources={mergeSources}
                             onJumpToSource={onJumpToSource}
+                            makeTitle={makeChipTitle}
                         />
                     )}
 

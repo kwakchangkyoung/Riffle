@@ -17,6 +17,12 @@ export interface TabMeta {
     title?: string;
     /** 병합 탭이면 원본 파일 id 목록 (이 필드가 있으면 openMerge로 연다) */
     mergeSourceIds?: number[];
+    /** 이어 보기 탭이면 멤버 경로 목록 (이 필드가 있으면 openConcat으로 연다) */
+    concatPaths?: string[];
+    /** 패턴으로 연 이어 보기 탭의 glob 패턴 (세션 복원 시 다시 펼친다) */
+    concatPattern?: string;
+    /** 이어 보기 → 시간순 병합 탭이면 원본 concat 문서 id (openMergeFromConcat으로 연다) */
+    mergeFromConcatId?: number;
 }
 
 interface TabBarProps {
@@ -84,12 +90,18 @@ export const TabBar: React.FC<TabBarProps> = ({
                     const active = tab.id === activeId;
                     const pct = progressPct(tab.progress);
                     const fullPath = tab.file?.path ?? tab.path;
-                    // 병합 탭 배지와 원격 탭 배지(sftp 호스트, s3 버킷)
+                    // 병합·이어 보기 탭 배지와 원격 탭 배지(sftp 호스트, s3 버킷)
                     const isMerge =
                         tab.mergeSourceIds !== undefined ||
+                        tab.mergeFromConcatId !== undefined ||
                         tab.file?.source === "merge";
-                    const remoteHost = isMerge ? null : remoteHostOf(fullPath);
-                    const s3Bucket = isMerge ? null : s3BucketOf(fullPath);
+                    const isConcat =
+                        tab.concatPaths !== undefined ||
+                        tab.concatPattern !== undefined ||
+                        tab.file?.source === "concat";
+                    const virtual = isMerge || isConcat;
+                    const remoteHost = virtual ? null : remoteHostOf(fullPath);
+                    const s3Bucket = virtual ? null : s3BucketOf(fullPath);
                     // 저장된 연결로 연 S3 파일이면 연결 이름 (배지에 버킷 대신 표시)
                     const s3ConnName = tab.file?.s3ConnectionName ?? null;
                     return (
@@ -134,6 +146,14 @@ export const TabBar: React.FC<TabBarProps> = ({
                                     title="여러 로그의 시간순 병합 뷰"
                                 >
                                     merge
+                                </span>
+                            )}
+                            {isConcat && (
+                                <span
+                                    className="mr-1.5 text-[9px] font-bold px-1 py-px rounded bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 shrink-0"
+                                    title="여러 파일을 이름순으로 이어 붙인 뷰"
+                                >
+                                    concat
                                 </span>
                             )}
                             {tab.file?.compressed === true && (

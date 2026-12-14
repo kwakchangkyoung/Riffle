@@ -5,7 +5,7 @@ import { remoteHostOf, s3BucketOf, s3DisplayPath } from "@/lib/remote";
 
 /** 병합에 참여할 수 있는 원본 탭 수 범위 (Rust MIN/MAX_MERGE_SOURCES와 동일) */
 export const MIN_MERGE_SOURCES = 2;
-export const MAX_MERGE_SOURCES = 8;
+export const MAX_MERGE_SOURCES = 256;
 
 interface MergeDialogProps {
     /** 병합 가능한 탭 목록 (이미 열린 비병합 탭, 탭 바 순서) */

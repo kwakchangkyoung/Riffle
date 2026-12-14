@@ -38,6 +38,8 @@ interface StatusBarProps {
     onClearHighlight?: () => void; // 단어 강조 해제 (× 버튼)
     mergeSourceCount?: number | null; // 병합 뷰: 원본 개수 (병합 탭이 아니면 null/미지정)
     mergeSourcePaths?: string[]; // 병합 뷰: 원본 경로 목록 (툴팁용)
+    concatMemberCount?: number | null; // 이어 보기 뷰: 멤버 파일 개수 (이어 보기 탭이 아니면 null/미지정)
+    concatMemberPaths?: string[]; // 이어 보기 뷰: 멤버 경로 목록 (툴팁용)
     overviewFraction?: number | null; // 개요 스캔 진행률 (0~1, null이면 미표시)
     overviewStartable?: boolean; // 수동 시작이 필요한 파일(에이전트 없는 원격) 여부
     onStartOverview?: () => void; // "개요 계산(전체 다운로드)" 버튼 핸들러
@@ -66,6 +68,8 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
         onClearHighlight,
         mergeSourceCount = null,
         mergeSourcePaths,
+        concatMemberCount = null,
+        concatMemberPaths,
         overviewFraction = null,
         overviewStartable = false,
         onStartOverview,
@@ -97,20 +101,25 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
                 : "-"
             : normalCurrentLine.toLocaleString("ko-KR");
 
-        // 병합 뷰 여부 (file.source가 "merge"인 가상 파일)
+        // 병합 뷰·이어 보기 뷰 여부 (file.source가 가상 문서 종류를 나타낸다)
         const isMergeView = file.source === "merge";
+        const isConcatView = file.source === "concat";
 
-        // 인덱싱/압축 해제/병합 구축 진행률 텍스트
+        // 인덱싱/압축 해제/병합 구축/이어 보기 인덱싱 진행률 텍스트
         let progressText = "";
         let progressTitle = "인덱싱 진행률";
         if (isMergeView) {
             progressTitle = "병합 구축 진행률";
+        } else if (isConcatView) {
+            progressTitle = "이어 보기 인덱싱 진행률";
         }
         if (indexProgress) {
             if (indexProgress.done) {
                 progressText = isMergeView
                     ? "병합 구축 완료 (100%)"
-                    : "인덱싱 완료 (100%)";
+                    : isConcatView
+                      ? "이어 보기 인덱싱 완료 (100%)"
+                      : "인덱싱 완료 (100%)";
             } else if (indexProgress.decompressing) {
                 progressTitle = "압축 해제 진행률";
                 if (indexProgress.totalBytes > 0) {
@@ -128,11 +137,26 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
                     (indexProgress.indexedBytes / indexProgress.totalBytes) *
                     100
                 ).toFixed(1);
-                progressText = isMergeView
-                    ? `병합 구축 중 ${pct}%`
-                    : `인덱싱 중 ${pct}%`;
+                if (isMergeView) {
+                    progressText = `병합 구축 중 ${pct}%`;
+                } else if (isConcatView) {
+                    // 완료된 멤버 수/전체 멤버 수를 함께 표시한다
+                    const doneMembers =
+                        indexProgress.doneMembers?.toLocaleString("ko-KR") ??
+                        "-";
+                    const totalMembers =
+                        indexProgress.totalMembers?.toLocaleString("ko-KR") ??
+                        "?";
+                    progressText = `이어 보기 인덱싱 ${doneMembers} / ${totalMembers} 파일 · ${pct}%`;
+                } else {
+                    progressText = `인덱싱 중 ${pct}%`;
+                }
             } else {
-                progressText = isMergeView ? "병합 구축 중..." : "인덱싱 중...";
+                progressText = isMergeView
+                    ? "병합 구축 중..."
+                    : isConcatView
+                      ? "이어 보기 인덱싱 중..."
+                      : "인덱싱 중...";
             }
         }
 
@@ -171,9 +195,30 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(
 
         return (
             <footer className="h-7 shrink-0 px-3 flex items-center justify-between text-xs bg-zinc-100 dark:bg-zinc-900 border-t border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 select-none font-mono">
-                {/* 좌측: 파일 경로 (병합 뷰는 원본 개수) */}
+                {/* 좌측: 파일 경로 (병합·이어 보기 뷰는 멤버 개수) */}
                 <div className="flex items-center space-x-2 truncate mr-4">
-                    {isMergeView ? (
+                    {isConcatView ? (
+                        <>
+                            <span
+                                className="px-1.5 py-0.2 rounded bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 font-semibold text-[10px] shrink-0"
+                                title={
+                                    concatMemberPaths?.join("\n") ??
+                                    "이어 보기 뷰"
+                                }
+                            >
+                                이어 보기
+                            </span>
+                            <span
+                                className="truncate"
+                                title={
+                                    concatMemberPaths?.join("\n") ??
+                                    "여러 파일을 이름순으로 이어 붙인 뷰 (스냅샷)"
+                                }
+                            >
+                                이어 보기: 파일 {concatMemberCount ?? 0}개
+                            </span>
+                        </>
+                    ) : isMergeView ? (
                         <>
                             <span
                                 className="px-1.5 py-0.2 rounded bg-violet-100 dark:bg-violet-900/60 text-violet-700 dark:text-violet-300 font-semibold text-[10px] shrink-0"

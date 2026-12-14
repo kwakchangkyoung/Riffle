@@ -41,6 +41,13 @@ fn build_menu(app: &AppHandle, recent: &[String]) -> tauri::Result<Menu<Wry>> {
         true,
         Some("CmdOrCtrl+Shift+O"),
     )?;
+    let open_pattern_item = MenuItem::with_id(
+        app,
+        "open_pattern",
+        "패턴으로 열기…",
+        true,
+        Some("CmdOrCtrl+Alt+O"),
+    )?;
     let close_tab_item = MenuItem::with_id(app, "close_tab", "탭 닫기", true, Some("CmdOrCtrl+W"))?;
     // PredefinedMenuItem::close_window는 macOS에서 단축키가 ⌘W로 고정되어
     // 탭 닫기(⌘W)와 충돌하므로, 일반 항목 + 네이티브 close로 ⌘⇧W를 지원한다.
@@ -93,6 +100,7 @@ fn build_menu(app: &AppHandle, recent: &[String]) -> tauri::Result<Menu<Wry>> {
         &[
             &open_item,
             &open_remote_item,
+            &open_pattern_item,
             &recent_menu,
             &PredefinedMenuItem::separator(app)?,
             &close_tab_item,
@@ -208,6 +216,8 @@ fn build_menu(app: &AppHandle, recent: &[String]) -> tauri::Result<Menu<Wry>> {
             settings.restore_session,
             None::<&str>,
         )?;
+        let install_cli_item =
+            MenuItem::with_id(app, "install_cli", "터미널 명령 설치…", true, None::<&str>)?;
         Submenu::with_items(
             app,
             app.package_info().name.clone(),
@@ -218,6 +228,7 @@ fn build_menu(app: &AppHandle, recent: &[String]) -> tauri::Result<Menu<Wry>> {
                 &check_updates_item,
                 &auto_update_item,
                 &restore_session_item,
+                &install_cli_item,
                 &PredefinedMenuItem::separator(app)?,
                 &PredefinedMenuItem::services(app, None)?,
                 &PredefinedMenuItem::separator(app)?,

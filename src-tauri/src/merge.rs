@@ -319,6 +319,77 @@ pub async fn open_merge(
     })
 }
 
+/// 이어 보기 문서의 멤버들로 시간순 병합 문서를 만든다.
+/// 멤버 LogFile을 재사용해 파일을 다시 열지 않는다 (지연 소스도 그대로 유효).
+/// 멤버 수가 MAX_MERGE_SOURCES를 넘으면 Err다.
+#[tauri::command]
+pub async fn open_merge_from_concat(
+    state: tauri::State<'_, AppState>,
+    id: u32,
+    local_offset_minutes: i32,
+    on_progress: Channel<IndexProgressDto>,
+) -> Result<FileInfo, String> {
+    let concat = state.get_concat(id)?;
+    let member_count = concat.doc.members().len();
+    if !(MIN_MERGE_SOURCES..=MAX_MERGE_SOURCES).contains(&member_count) {
+        return Err(format!(
+            "시간순 병합은 멤버가 {MIN_MERGE_SOURCES}~{MAX_MERGE_SOURCES}개일 때만 만들 수 있습니다 ({member_count}개)."
+        ));
+    }
+    // 이어 보기 문서의 인덱싱 취소 플래그 — 멤버 인덱싱 완료 대기에 그대로 쓴다
+    let concat_cancel = {
+        let files = state.files.lock().unwrap_or_else(|p| p.into_inner());
+        files
+            .get(&id)
+            .map(|f| f.cancel.clone())
+            .ok_or_else(|| format!("ID {id}에 해당하는 열린 파일을 찾을 수 없습니다."))?
+    };
+
+    let files: Vec<Arc<riffle_core::LogFile>> = concat.doc.members().to_vec();
+    let cancels = vec![concat_cancel; files.len()];
+    let size: u64 = files.iter().map(|f| f.source().len()).sum();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ctx = TsContext {
+        local_offset_minutes,
+        default_year: year_of_unix_secs(now_secs),
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let merge = MergeDoc {
+        index: MergeIndex::new(files, ctx),
+        source_paths: concat.member_paths.clone(),
+    };
+    let merge_id = state.insert_merge(merge, cancel.clone());
+    let merge = state.get_merge(merge_id)?;
+    let concat_cancel = cancels[0].clone();
+
+    std::thread::spawn(move || {
+        // 지연 열린 gz 멤버는 해제 전에도 "길이 0, 인덱스 완료"로 보이므로
+        // 멤버별 완료 대신 이어 보기 문서 전체의 인덱싱 완료를 먼저 기다린다
+        while !concat.doc.is_done() {
+            if cancel.load(Ordering::Relaxed) || concat_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        run_merge_build(merge, cancels, cancel, on_progress);
+    });
+
+    Ok(FileInfo {
+        id: merge_id,
+        path: format!("merge://{merge_id}"),
+        size,
+        compressed: false,
+        remote: false,
+        source: "merge".to_string(),
+        agent: false,
+        s3_connection_name: None,
+    })
+}
+
 /// 유효 타임스탬프가 ts_ms 이상인 첫 병합 위치를 반환한다.
 /// 없으면 병합 줄 수(끝 위치)를 반환한다.
 #[tauri::command]

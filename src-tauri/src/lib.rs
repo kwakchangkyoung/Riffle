@@ -1,6 +1,7 @@
 // Riffle Tauri 애플리케이션 진입점
 
 pub mod bookmarks;
+pub mod cli;
 pub mod commands;
 pub mod concat;
 pub mod menu;
@@ -21,15 +22,16 @@ pub mod tail;
 mod testutil;
 
 use bookmarks::{get_bookmarks, set_bookmarks};
+use cli::install_cli;
 use commands::{
     cancel_filter, cancel_search, close_file, copy_lines, delete_filter_preset, detect_columns,
     filter_density, filter_index_of, get_filter, get_filter_lines, get_filtered_lines,
     get_full_line, get_lines, get_recent_files, list_filter_presets, open_file, save_filter_preset,
     search, search_density, search_hit_at, search_nav, start_filter, take_pending_open,
-    validate_filter, validate_query,
+    take_pending_requests, validate_filter, validate_query,
 };
 use concat::{concat_member_paths, concat_members, expand_glob_paths, open_concat};
-use merge::{merge_position_at_time, merge_sources, open_merge};
+use merge::{merge_position_at_time, merge_sources, open_merge, open_merge_from_concat};
 use overview::{cancel_overview, get_timeline, start_overview};
 use remote::{cancel_listing, list_ssh_hosts, remote_home, sftp_list_stream};
 use s3::{
@@ -68,6 +70,8 @@ pub fn run() {
             get_full_line,
             get_recent_files,
             take_pending_open,
+            take_pending_requests,
+            install_cli,
             get_settings,
             set_auto_check_updates,
             get_agent_hosts,
@@ -101,6 +105,7 @@ pub fn run() {
             get_bookmarks,
             set_bookmarks,
             open_merge,
+            open_merge_from_concat,
             merge_position_at_time,
             merge_sources,
             open_concat,

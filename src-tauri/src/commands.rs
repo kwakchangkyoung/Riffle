@@ -1227,6 +1227,15 @@ pub async fn take_pending_open(state: tauri::State<'_, AppState>) -> Result<Vec<
     Ok(state.take_pending_open())
 }
 
+/// 터미널 riffle 명령의 열기 요청 목록을 한 번만 반환한다 (콜드 스타트 대응).
+/// .riffle-list 목록 파일은 opened.rs에서 읽은 뒤 지워지고 여기서는 파싱 결과만 전달한다.
+#[tauri::command]
+pub async fn take_pending_requests(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<crate::cli::OpenRequestDto>, String> {
+    Ok(state.take_pending_requests())
+}
+
 /// 검색어 문법 유효성을 검사한다 (Matcher 컴파일 성공 여부).
 #[tauri::command]
 pub async fn validate_query(query: QueryDto) -> Result<(), String> {

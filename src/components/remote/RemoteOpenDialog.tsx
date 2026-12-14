@@ -25,8 +25,10 @@ interface RecentLoc {
 
 interface RemoteOpenDialogProps {
     onClose: () => void;
-    /** 선택한 원격 파일들을 sftp:// URI 목록으로 넘겨 탭으로 연다 */
+    /** 선택한 원격 파일들을 sftp:// URI 목록으로 넘겨 각각 탭으로 연다 */
     onOpenPaths: (paths: string[]) => void;
+    /** 선택한 원격 파일들을 하나의 이어 보기 뷰로 연다 (URI는 이름순 정렬) */
+    onOpenConcatPaths: (paths: string[]) => void;
 }
 
 function toErrorMessage(err: unknown): string {
@@ -82,6 +84,7 @@ function saveRecentLocs(locs: RecentLoc[]): void {
 export const RemoteOpenDialog: React.FC<RemoteOpenDialogProps> = ({
     onClose,
     onOpenPaths,
+    onOpenConcatPaths,
 }) => {
     // 상단 세그먼트: SSH(SFTP) / S3 탭 전환
     const [mode, setMode] = useState<"ssh" | "s3">("ssh");
@@ -257,6 +260,21 @@ export const RemoteOpenDialog: React.FC<RemoteOpenDialogProps> = ({
         [connectedHost, dir, onOpenPaths, onClose],
     );
 
+    // 선택한 파일들을 하나의 이어 보기 뷰로 연다 (URI는 이름순 정렬)
+    const openFilesConcat = useCallback(
+        (names: string[]) => {
+            if (connectedHost === null || dir === null || names.length === 0) {
+                return;
+            }
+            const uris = names
+                .map((n) => remoteUriOf(connectedHost, joinPath(dir, n)))
+                .sort();
+            onOpenConcatPaths(uris);
+            onClose();
+        },
+        [connectedHost, dir, onOpenConcatPaths, onClose],
+    );
+
     // Esc로 닫기 (입력창에서는 각 입력이 우선 처리)
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
@@ -314,7 +332,11 @@ export const RemoteOpenDialog: React.FC<RemoteOpenDialogProps> = ({
                 </div>
 
                 {mode === "s3" ? (
-                    <S3Panel onOpenPaths={onOpenPaths} onClose={onClose} />
+                    <S3Panel
+                        onOpenPaths={onOpenPaths}
+                        onOpenConcatPaths={onOpenConcatPaths}
+                        onClose={onClose}
+                    />
                 ) : (
                     <>
                         {/* 호스트 입력 + 자동완성 */}
@@ -551,6 +573,7 @@ export const RemoteOpenDialog: React.FC<RemoteOpenDialogProps> = ({
                                     loadDir(joinPath(dir, name))
                                 }
                                 onOpen={openFiles}
+                                onOpenConcat={openFilesConcat}
                                 onCancel={onClose}
                                 emptyText="빈 디렉터리입니다"
                                 itemName="파일"

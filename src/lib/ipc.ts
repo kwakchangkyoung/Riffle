@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-/** 파일을 연 소스 종류 ("merge"는 병합 가상 뷰, Phase 17) */
-export type FileSource = "local" | "sftp" | "s3" | "merge";
+/** 파일을 연 소스 종류 ("merge"는 병합 가상 뷰, "concat"은 이어 보기 가상 뷰) */
+export type FileSource = "local" | "sftp" | "s3" | "merge" | "concat";
 
 export interface FileInfo {
     id: number;
@@ -28,6 +28,10 @@ export interface IndexProgress {
     error: string | null;
     /** 에이전트를 쓰지 못해 일반 방식으로 폴백할 때의 안내 문구 (한 번만 채워 보낸다) */
     notice?: string | null;
+    /** 이어 보기 전용: 처리를 끝낸 멤버 수 */
+    doneMembers?: number;
+    /** 이어 보기 전용: 전체 멤버 수 */
+    totalMembers?: number;
 }
 
 export interface QueryOptions {
@@ -421,10 +425,43 @@ export async function takePendingOpen(): Promise<string[]> {
 }
 
 /**
- * 종료 시 저장된 탭 세션 (열린 탭 경로 목록 + 활성 탭 인덱스).
+ * 터미널 `riffle` 명령의 열기 요청 한 건 ("open-request" 이벤트 페이로드).
+ * paths 가 있으면 그 경로들을(2개 이상이면 이어 보기), pattern 이 있으면
+ * 앱이 패턴을 펼쳐 이어 보기로 연다 (Rust OpenRequestDto와 1:1).
+ */
+export interface OpenRequest {
+    paths?: string[];
+    pattern?: string;
+}
+
+/**
+ * 콜드 스타트로 보관된 터미널 명령의 열기 요청 목록을 한 번만 가져옵니다.
+ */
+export function takePendingRequests(): Promise<OpenRequest[]> {
+    return invoke<OpenRequest[]>("take_pending_requests");
+}
+
+/**
+ * /usr/local/bin/riffle 래퍼를 설치합니다.
+ * 반환값은 사용자에게 보여줄 안내 문구이고, 실패·취소 시 reject합니다.
+ */
+export function installCli(): Promise<string> {
+    return invoke<string>("install_cli");
+}
+
+/**
+ * 세션의 탭 하나: 경로 문자열(일반 파일) 또는 이어 보기 탭 정보.
+ * 이어 보기 탭은 패턴으로 연 경우 pattern만 저장해 복원 시 다시 펼치고,
+ * 직접 고른 탭은 멤버 경로 목록을 저장한다 (Rust SessionPathDto와 1:1).
+ */
+export type SessionTabEntry =
+    string | { kind: "concat"; pattern?: string; paths?: string[] };
+
+/**
+ * 종료 시 저장된 탭 세션 (열린 탭 목록 + 활성 탭 인덱스).
  */
 export interface Session {
-    paths: string[];
+    paths: SessionTabEntry[];
     activeIndex: number | null;
 }
 
@@ -734,6 +771,101 @@ export function mergePositionAtTime(id: number, tsMs: number): Promise<number> {
  */
 export function mergeSources(id: number): Promise<MergeSource[]> {
     return invoke<MergeSource[]>("merge_sources", { id });
+}
+
+/**
+ * 이어 보기 문서의 멤버들로 시간순 병합 문서를 만듭니다.
+ * 멤버 LogFile을 재사용해 파일을 다시 열지 않으며, 멤버는 2~256개여야 합니다.
+ * 반환된 FileInfo.path는 "merge://<id>"이고 source는 "merge"입니다.
+ */
+export function openMergeFromConcat(
+    id: number,
+    onProgress: (p: IndexProgress) => void,
+): Promise<FileInfo> {
+    const channel = new Channel<IndexProgress>();
+    channel.onmessage = onProgress;
+    return invoke<FileInfo>("open_merge_from_concat", {
+        id,
+        localOffsetMinutes: -new Date().getTimezoneOffset(),
+        onProgress: channel,
+    });
+}
+
+// ===== 여러 파일 이어 보기 (Phase 23) =====
+
+/** 이어 보기 인덱싱 진행 이벤트 (Rust ConcatProgressDto와 1:1, camelCase) */
+export interface ConcatProgress {
+    processedBytes: number;
+    totalBytes: number;
+    lineCount: number;
+    doneMembers: number;
+    totalMembers: number;
+    done: boolean;
+    error: string | null;
+    /** 완료 이벤트에만 실려 오는 멤버별 확정 줄 수 */
+    memberLineCounts?: number[] | null;
+}
+
+/** 이어 보기 멤버 한 개의 정보 (Rust ConcatMemberInfo와 1:1, camelCase) */
+export interface ConcatMemberInfo {
+    /** 멤버 파일 경로 또는 원격 URI */
+    path: string;
+    /** 표시 이름 (마지막 경로 세그먼트) */
+    displayName: string;
+    /** 크기 (gz는 압축 크기) */
+    size: number;
+    /** 줄 수 — 인덱싱 완료 이벤트의 memberLineCounts로 갱신된다 */
+    lineCount: number;
+    /** 멤버의 시작 전체 줄 번호 — 앞 멤버가 모두 완료돼야 확정된다 */
+    startLine: number | null;
+}
+
+/** open_concat 응답 (Rust ConcatInfo와 1:1, camelCase) */
+export interface ConcatInfo {
+    id: number;
+    kind: string;
+    /** 식별 경로 ("concat://<id>") */
+    path: string;
+    totalSize: number;
+    members: ConcatMemberInfo[];
+}
+
+/**
+ * 경로 목록을 순서대로 이어 붙인 가상 이어 보기 문서를 엽니다.
+ * 이름순 정렬은 호출자가 정해 넘깁니다 (JS 기본 sort가 바이트 순과 같습니다).
+ * 반환된 ConcatInfo.path는 "concat://<id>"입니다.
+ */
+export function openConcat(
+    paths: string[],
+    onProgress: (p: ConcatProgress) => void,
+): Promise<ConcatInfo> {
+    const channel = new Channel<ConcatProgress>();
+    channel.onmessage = onProgress;
+    return invoke<ConcatInfo>("open_concat", { paths, onProgress: channel });
+}
+
+/** 이어 보기 멤버의 표시 경로 목록을 조회합니다 (세션 복원·병합 전환용). */
+export function concatMemberPaths(id: number): Promise<string[]> {
+    return invoke<string[]>("concat_member_paths", { id });
+}
+
+/** 이어 보기 멤버 정보(경로, 표시 이름, 크기, 확정 줄 수)를 조회합니다. */
+export function concatMembers(id: number): Promise<ConcatMemberInfo[]> {
+    return invoke<ConcatMemberInfo[]>("concat_members", { id });
+}
+
+/** expand_glob_paths 응답 항목 (Rust GlobPathDto와 1:1) */
+export interface GlobPath {
+    path: string;
+    size: number;
+}
+
+/**
+ * 셸 스타일 패턴을 펼쳐 일치하는 로컬 파일 목록을 이름순으로 반환합니다.
+ * 파일 이름 부분에만 *, ?, [abc], [a-z], [!x]를 쓸 수 있습니다.
+ */
+export function expandGlobPaths(pattern: string): Promise<GlobPath[]> {
+    return invoke<GlobPath[]>("expand_glob_paths", { pattern });
 }
 
 // ===== 서버 측 가속 (원격 에이전트, Phase 18) =====

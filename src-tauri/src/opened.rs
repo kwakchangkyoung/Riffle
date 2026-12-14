@@ -1,7 +1,10 @@
 // macOS 파일 연결: Finder "다음으로 열기"/더블클릭/다중 선택으로 전달된 file:// URL 처리
 
+use std::path::Path;
+
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Url};
 
+use crate::cli;
 use crate::state::AppState;
 
 /// file:// URL을 로컬 파일 경로 문자열로 변환한다.
@@ -23,24 +26,49 @@ pub fn file_urls_to_paths(urls: &[Url]) -> Vec<String> {
 
 /// RunEvent::Opened 수신 시 호출된다.
 /// 전달된 모든 파일 경로를 순서대로 처리한다.
-/// 프론트 준비 전에는 pending_open에 누적해 두고 프론트가 take_pending_open으로
-/// 가져가며, 준비 후에는 "open-files" 이벤트(payload: Vec<String>)를 emit한다.
+/// .riffle-list 목록 파일(터미널 `riffle` 명령)은 일반 파일이 아니라
+/// 열기 요청으로 해석해 "open-request" 이벤트로 전달한다.
+/// 프론트 준비 전에는 pending_open/pending_requests에 누적해 두고
+/// 프론트가 take_pending_open/take_pending_requests로 가져간다.
 pub fn handle_run_event(app: &AppHandle, event: RunEvent) {
     if let RunEvent::Opened { urls } = event {
         let paths = file_urls_to_paths(&urls);
         if paths.is_empty() {
             return;
         }
+        // .riffle-list 목록 파일을 골라 열기 요청으로 변환하고, 나머지는 일반 경로다
+        let mut normal: Vec<String> = Vec::new();
+        let mut requests: Vec<cli::OpenRequestDto> = Vec::new();
+        for p in paths {
+            if cli::is_open_list(&p) {
+                match cli::read_open_list(Path::new(&p)) {
+                    Ok(list) => requests.extend(list),
+                    Err(e) => eprintln!("riffle 목록 파일 처리 실패 ({p}): {e}"),
+                }
+            } else {
+                normal.push(p);
+            }
+        }
         let state = app.state::<AppState>();
         if state.is_front_ready() {
             // 프론트 준비 완료: 리스너가 살아 있으므로 emit만 한다.
             // pending_open에 저장하면 이후 take_pending_open과 중복 열기가 생긴다.
-            if let Err(e) = app.emit("open-files", paths) {
+            if !normal.is_empty()
+                && let Err(e) = app.emit("open-files", normal)
+            {
                 eprintln!("open-files 이벤트 전송 실패: {e}");
             }
+            for req in requests {
+                if let Err(e) = app.emit("open-request", req) {
+                    eprintln!("open-request 이벤트 전송 실패: {e}");
+                }
+            }
         } else {
-            // 콜드 스타트: 프론트 리스너 등록 전일 수 있으므로 pending_open에 누적한다.
-            state.push_pending_open(paths);
+            // 콜드 스타트: 프론트 리스너 등록 전일 수 있으므로 대기 목록에 누적한다.
+            if !normal.is_empty() {
+                state.push_pending_open(normal);
+            }
+            state.push_pending_requests(requests);
         }
     }
 }

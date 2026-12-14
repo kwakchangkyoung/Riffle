@@ -454,7 +454,33 @@ export class LineCache {
                     return;
                 }
                 this.pending.delete(blockIndex);
-                this.attempts.delete(blockIndex);
+
+                // 응답 직전에 인덱싱이 끝나면(완료 진행 이벤트가 응답보다 먼저 도착)
+                // 확인된 줄 수보다 적은 블록이 완료로 굳어 빈 줄로 남는다.
+                // 일반 모드에서 기대보다 짧으면 잠시 뒤 다시 요청한다 (횟수 제한).
+                const expected = Math.min(
+                    BLOCK_SIZE,
+                    Math.max(0, this.lineCount - start),
+                );
+                const isShort =
+                    this.source.kind === "normal" &&
+                    this.fetchSeq === seq &&
+                    lines.length < expected;
+                if (isShort && attempt < MAX_ATTEMPTS) {
+                    this.attempts.set(blockIndex, attempt + 1);
+                    setTimeout(
+                        () => {
+                            if (this.fetchSeq !== seq) {
+                                this.attempts.delete(blockIndex);
+                                return;
+                            }
+                            this.fetchBlock(blockIndex);
+                        },
+                        RETRY_DELAY_MS * (attempt + 1),
+                    );
+                } else {
+                    this.attempts.delete(blockIndex);
+                }
 
                 if (this.fetchSeq !== seq) {
                     // 요청 중 쿼리/파일 세대가 바뀜: 결과를 버리고 최신 범위를 재요청

@@ -10,14 +10,18 @@ import {
     cancelFilter,
     cancelOverview,
     closeFile,
+    concatMembers,
     copyLines,
     detectColumns,
+    expandGlobPaths,
     filterIndexOf,
     getBookmarks,
     mergePositionAtTime,
     mergeSources,
+    openConcat,
     openFile,
     openMerge,
+    openMergeFromConcat,
     searchDensity,
     searchNav,
     setBookmarks as saveBookmarksIpc,
@@ -26,6 +30,9 @@ import {
     startOverview,
     type Bookmark,
     type Columns,
+    type ConcatInfo,
+    type ConcatMemberInfo,
+    type ConcatProgress,
     type FileInfo,
     type FilterSpec,
     type IndexProgress,
@@ -38,6 +45,11 @@ import {
     type TailEvent,
 } from "@/lib/ipc";
 import { isMergePath, mergeShortName, mergeSourceColor } from "@/lib/merge";
+import {
+    commonPrefix,
+    concatMemberShortName,
+    isConcatPath,
+} from "@/lib/concat";
 import { isRemotePath, s3DisplayPath } from "@/lib/remote";
 import { LineCache } from "@/lib/lineCache";
 import { useTauriListener } from "@/lib/useTauriListener";
@@ -49,6 +61,7 @@ import { LogViewport } from "@/components/viewer/LogViewport";
 import { TimelinePanel } from "@/components/viewer/Timeline";
 import { FullLinePanel } from "@/components/viewer/FullLinePanel";
 import { BookmarkPanel } from "@/components/bookmarks/BookmarkPanel";
+import { ConcatMemberPanel } from "@/components/ConcatMemberPanel";
 import { GotoLineDialog } from "@/components/GotoLineDialog";
 import { SearchBar } from "@/components/search/SearchBar";
 import { FilterBar } from "@/components/filter/FilterBar";
@@ -112,6 +125,12 @@ interface FileTabProps {
     path: string;
     /** 병합 탭이면 원본 파일 id 목록 — null이 아니면 openFile 대신 openMerge로 연다 */
     mergeSourceIds?: number[] | null;
+    /** 이어 보기 탭이면 멤버 경로 목록 — null이 아니면 openFile 대신 openConcat으로 연다 */
+    concatPaths?: string[] | null;
+    /** 패턴으로 연 이어 보기 탭의 glob 패턴 (concatPaths가 비어 있을 때 다시 펼친다) */
+    concatPattern?: string | null;
+    /** 이어 보기 → 시간순 병합 탭이면 원본 concat 문서 id (openMergeFromConcat으로 연다) */
+    mergeFromConcatId?: number | null;
     /** 활성 탭 여부 — false이면 화면을 숨기고 단축키/메뉴 명령을 무시한다 */
     isActive: boolean;
     /** 전역 글자 크기 (App 상태) */
@@ -134,6 +153,10 @@ interface FileTabProps {
     onFontSizeAdjust?: (delta: number) => void;
     /** 병합 탭에서 원본 탭으로 이동 요청 (원본 경로, 0-based 원본 줄) */
     onJumpToSource?: (path: string, sourceLine: number) => void;
+    /** 이어 보기 멤버를 각각 탭으로 열기 요청 (멤버 경로 목록) */
+    onOpenPathsSeparate?: (paths: string[]) => void;
+    /** 이어 보기 멤버들로 시간순 병합 탭을 여는 요청 */
+    onMergeFromConcat?: (concatId: number) => void;
     /** App이 요청한 줄 이동 (병합 탭에서 이 탭으로 점프할 때). key는 재요청 구분용 */
     gotoRequest?: { line: number; key: number } | null;
 }
@@ -148,6 +171,9 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
         tabId,
         path,
         mergeSourceIds = null,
+        concatPaths = null,
+        concatPattern = null,
+        mergeFromConcatId = null,
         isActive,
         fontSize,
         syntaxEnabled,
@@ -159,6 +185,8 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
         onTailChange,
         onFontSizeAdjust,
         onJumpToSource,
+        onOpenPathsSeparate,
+        onMergeFromConcat,
         gotoRequest = null,
     }) => {
         const [file, setFile] = useState<FileInfo | null>(null);
@@ -231,6 +259,12 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
         const [mergeSourceList, setMergeSourceList] = useState<MergeSource[]>(
             [],
         );
+
+        // 이어 보기 뷰 상태 (Phase 23): 멤버 목록(경로·이름·크기·줄 수)과 멤버 패널.
+        const [concatMemberList, setConcatMemberList] = useState<
+            ConcatMemberInfo[]
+        >([]);
+        const [concatPanelOpen, setConcatPanelOpen] = useState(false);
 
         // 개요 스캔 상태 (Phase 22): 오류 분포 지도·타임라인의 데이터 원천.
         // 파일 전환 시 초기화되고, tail로 줄이 늘어나도 자동 재계산하지 않는다.
@@ -523,12 +557,13 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
             handleTopLineChange,
         ]);
 
-        // 스크롤 위치 저장: 복원이 끝난 뒤 topLine 변경을 디바운스로 기록한다 (병합 탭 제외)
+        // 스크롤 위치 저장: 복원이 끝난 뒤 topLine 변경을 디바운스로 기록한다 (병합·이어 보기 탭 제외)
         useEffect(() => {
             if (
                 file === null ||
                 !restoreSettledRef.current ||
-                isMergePath(file.path)
+                isMergePath(file.path) ||
+                isConcatPath(file.path)
             ) {
                 return;
             }
@@ -644,8 +679,10 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                     });
                 }
 
-                // 병합 원본 목록 초기화 (열기 성공 시 다시 채운다)
+                // 병합 원본/이어 보기 멤버 목록 초기화 (열기 성공 시 다시 채운다)
                 setMergeSourceList([]);
+                setConcatMemberList([]);
+                setConcatPanelOpen(false);
 
                 // 캐시 및 화면 상태 초기화
                 normalLineCache.setFile(null);
@@ -719,6 +756,16 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                             progress.lineCount,
                             progress.done,
                         );
+                        // 병합 구축 완료: 열 때 아직 인덱싱 중이던 원본의 줄 수를 다시 가져온다
+                        const opened = currentFileRef.current;
+                        if (progress.done && opened?.source === "merge") {
+                            mergeSources(opened.id)
+                                .then((srcs) => {
+                                    if (openSeqRef.current !== seq) return;
+                                    setMergeSourceList(srcs);
+                                })
+                                .catch(() => {});
+                        }
                         // 에이전트 폴백 사유 등 1회성 안내 (Rust가 첫 진행 이벤트에만 싣는다)
                         if (progress.notice) {
                             setIndexNotice(progress.notice);
@@ -730,17 +777,110 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                         ) {
                             lastProgressErrorRef.current = progress.error;
                             setErrorMessage(
-                                mergeSourceIds !== null
+                                mergeSourceIds !== null ||
+                                    mergeFromConcatId !== null
                                     ? `병합 구축 실패: ${progress.error}`
-                                    : `압축 해제 실패: ${progress.error} (그때까지 해제된 내용은 볼 수 있습니다)`,
+                                    : concatPaths !== null ||
+                                        concatPattern !== null
+                                      ? `이어 보기 인덱싱 실패: ${progress.error}`
+                                      : `압축 해제 실패: ${progress.error} (그때까지 해제된 내용은 볼 수 있습니다)`,
                             );
                         }
                     };
-                    // 병합 탭은 openFile이 아니라 openMerge로 가상 파일을 연다
+                    // 이어 보기 진행 이벤트를 IndexProgress 형태로 옮긴다
+                    // (doneMembers/totalMembers는 이어 보기 인덱싱 표시용 추가 필드)
+                    const onConcatProgress = (p: ConcatProgress) => {
+                        // 완료 이벤트의 멤버별 확정 줄 수를 멤버 목록에 반영한다
+                        if (
+                            p.memberLineCounts !== null &&
+                            p.memberLineCounts !== undefined &&
+                            openSeqRef.current === seq
+                        ) {
+                            const counts = p.memberLineCounts;
+                            setConcatMemberList((prev) =>
+                                prev.map((m, i) => ({
+                                    ...m,
+                                    lineCount: counts[i] ?? m.lineCount,
+                                })),
+                            );
+                        }
+                        onOpenProgress({
+                            indexedBytes: p.processedBytes,
+                            totalBytes: p.totalBytes,
+                            lineCount: p.lineCount,
+                            done: p.done,
+                            contentBytes: p.processedBytes,
+                            decompressing: false,
+                            error: p.error,
+                            doneMembers: p.doneMembers,
+                            totalMembers: p.totalMembers,
+                        });
+                    };
+
+                    // ConcatInfo를 FileInfo 형태로 변환한다 (path는 "concat://<id>")
+                    const toFileInfo = (c: ConcatInfo): FileInfo => ({
+                        id: c.id,
+                        path: c.path,
+                        size: c.totalSize,
+                        compressed: false,
+                        remote: false,
+                        source: "concat",
+                        agent: false,
+                        s3ConnectionName: null,
+                    });
+
+                    // 병합/이어 보기 탭은 openFile이 아니라 전용 명령으로 가상 파일을 연다.
+                    // concatPattern 탭(세션 복원)은 저장된 패턴을 다시 펼쳐 연다.
                     const info =
                         mergeSourceIds !== null
                             ? await openMerge(mergeSourceIds, onOpenProgress)
-                            : await openFile(openPath, onOpenProgress);
+                            : mergeFromConcatId !== null
+                              ? await (async () => {
+                                    if (mergeFromConcatId >= 0) {
+                                        return await openMergeFromConcat(
+                                            mergeFromConcatId,
+                                            onOpenProgress,
+                                        );
+                                    }
+                                    // 패턴으로 여는 시간순 병합(-1 센티널):
+                                    // concat 문서를 먼저 만들어 그 멤버를 재사용해 병합한다
+                                    const c = await openConcat(
+                                        concatPaths ?? [],
+                                        onConcatProgress,
+                                    );
+                                    return await openMergeFromConcat(
+                                        c.id,
+                                        onOpenProgress,
+                                    );
+                                })()
+                              : concatPaths !== null || concatPattern !== null
+                                ? toFileInfo(
+                                      await openConcat(
+                                          await (async (): Promise<
+                                              string[]
+                                          > => {
+                                              if (
+                                                  concatPaths !== null &&
+                                                  concatPaths.length > 0
+                                              ) {
+                                                  return concatPaths;
+                                              }
+                                              const expanded =
+                                                  await expandGlobPaths(
+                                                      concatPattern ?? "",
+                                                  );
+                                              const paths = expanded.map(
+                                                  (m) => m.path,
+                                              );
+                                              if (paths.length === 0) {
+                                                  throw `패턴과 일치하는 파일이 없습니다: ${concatPattern ?? ""}`;
+                                              }
+                                              return paths;
+                                          })(),
+                                          onConcatProgress,
+                                      ),
+                                  )
+                                : await openFile(openPath, onOpenProgress);
 
                     // 열리는 도중 다른 파일 열기 요청이 시작되었으면 취소
                     if (openSeqRef.current !== seq) {
@@ -765,6 +905,16 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                             .catch((err) => {
                                 console.warn("병합 원본 목록 조회 실패:", err);
                             });
+                    } else if (info.source === "concat") {
+                        // 이어 보기 탭: 멤버 목록(칩/패널용)을 가져온다
+                        concatMembers(info.id)
+                            .then((members) => {
+                                if (openSeqRef.current !== seq) return;
+                                setConcatMemberList(members);
+                            })
+                            .catch((err) => {
+                                console.warn("이어 보기 멤버 조회 실패:", err);
+                            });
                     } else {
                         // 인덱싱 시작과 함께 컬럼 형식을 감지한다 (파일별 캐시, 실패해도 뷰어 동작에 지장 없음)
                         detectColumns(info.id)
@@ -778,9 +928,11 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                     }
 
                     // 저장된 북마크를 불러온다 (머리 지문이 다르면 stale=true로 안내)
-                    // 병합 뷰는 북마크를 지원하지 않으므로 건너뛴다
+                    // 병합·이어 보기 뷰는 북마크를 지원하지 않으므로 건너뛴다
                     const bookmarksPromise =
-                        info.source === "merge" ? null : getBookmarks(info.id);
+                        info.source === "merge" || info.source === "concat"
+                            ? null
+                            : getBookmarks(info.id);
                     bookmarksPromise
                         ?.then((bm) => {
                             if (openSeqRef.current !== seq) return;
@@ -805,8 +957,12 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                         });
 
                     // 이전에 보던 스크롤 위치 복원 예약 (로테이션 재오픈은 맨 아래로 가므로 제외)
-                    // 병합 탭은 매번 새로 만드는 스냅샷이라 위치 복원을 하지 않는다
-                    if (!options?.preserveTail && !isMergePath(info.path)) {
+                    // 병합·이어 보기 탭은 매번 새로 만드는 스냅샷이라 위치 복원을 하지 않는다
+                    if (
+                        !options?.preserveTail &&
+                        !isMergePath(info.path) &&
+                        !isConcatPath(info.path)
+                    ) {
                         const saved = loadScrollPos(info.path);
                         if (saved !== null) {
                             pendingPosRef.current = saved;
@@ -844,6 +1000,9 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
             [
                 tabId,
                 mergeSourceIds,
+                concatPaths,
+                concatPattern,
+                mergeFromConcatId,
                 normalLineCache,
                 filteredLineCache,
                 filterLineCache,
@@ -887,10 +1046,11 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                 void flushBookmarks();
                 const current = currentFileRef.current;
                 if (current !== null) {
-                    // 탭이 닫혀도 마지막 위치가 남도록 즉시 저장한다 (병합 탭 제외)
+                    // 탭이 닫혀도 마지막 위치가 남도록 즉시 저장한다 (병합·이어 보기 탭 제외)
                     if (
                         restoreSettledRef.current &&
-                        !isMergePath(current.path)
+                        !isMergePath(current.path) &&
+                        !isConcatPath(current.path)
                     ) {
                         saveScrollPos(current.path, topLineRef.current);
                     }
@@ -906,12 +1066,13 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
         const handleToggleTail = useCallback(() => {
             const current = currentFileRef.current;
             // 압축 파일(.gz)은 임시 파일 해제 방식이고, S3 객체는 불변,
-            // 병합 뷰는 스냅샷이라 tail 모드를 지원하지 않는다
+            // 병합·이어 보기 뷰는 스냅샷이라 tail 모드를 지원하지 않는다
             if (
                 !current ||
                 current.compressed ||
                 current.source === "s3" ||
-                current.source === "merge"
+                current.source === "merge" ||
+                current.source === "concat"
             )
                 return;
             const next = !tailEnabledRef.current;
@@ -2328,17 +2489,74 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
             [filterSpec],
         );
 
-        // 병합 뷰 여부와 원본 칩 정보 (원본 순번 → 색·짧은 이름)
+        // 병합 뷰·이어 보기 뷰 여부와 원본/멤버 칩 정보 (번호 → 색·짧은 이름)
         const isMergeView = file?.source === "merge";
+        const isConcatView = file?.source === "concat";
+        // 멤버 이름의 공통 접두사 (칩·패널에서 접두사를 뺀 짧은 이름 표시용)
+        const concatPrefix = useMemo(
+            () =>
+                isConcatView
+                    ? commonPrefix(concatMemberList.map((m) => m.displayName))
+                    : "",
+            [isConcatView, concatMemberList],
+        );
         const mergeChips = useMemo(
             () =>
-                mergeSourceList.map((s) => ({
-                    index: s.index,
-                    name: mergeShortName(s.path),
-                    color: mergeSourceColor(s.index),
-                    path: s.path,
-                })),
-            [mergeSourceList],
+                isConcatView
+                    ? concatMemberList.map((m, i) => ({
+                          index: i,
+                          name: concatMemberShortName(
+                              m.displayName,
+                              concatPrefix,
+                          ),
+                          label: m.displayName,
+                          color: mergeSourceColor(i),
+                          path: m.path,
+                      }))
+                    : mergeSourceList.map((s) => ({
+                          index: s.index,
+                          name: mergeShortName(s.path),
+                          color: mergeSourceColor(s.index),
+                          path: s.path,
+                      })),
+            [isConcatView, concatMemberList, concatPrefix, mergeSourceList],
+        );
+
+        // 현재 화면 상단 줄이 속한 멤버 번호 (패널 강조용).
+        // startLine이 확정된 마지막 멤버를 topLine 기준으로 찾는다.
+        const currentConcatMember = useMemo(() => {
+            if (!isConcatView || concatMemberList.length === 0) return null;
+            const top = Math.floor(topLine);
+            let found: number | null = null;
+            for (let i = 0; i < concatMemberList.length; i++) {
+                const m = concatMemberList[i];
+                if (m.startLine !== null && m.startLine <= top) {
+                    found = i;
+                } else if (m.startLine !== null && m.startLine > top) {
+                    break;
+                }
+            }
+            return found;
+        }, [isConcatView, concatMemberList, topLine]);
+
+        // 멤버 패널 클릭: 그 파일의 첫 줄로 이동한다
+        const handleConcatMemberNavigate = useCallback(
+            (memberIndex: number) => {
+                const member = concatMemberList[memberIndex];
+                if (member === undefined || member.startLine === null) return;
+                const visibleRows =
+                    viewportHeightRef.current > 0
+                        ? viewportHeightRef.current / rowHeightRef.current
+                        : 30;
+                const maxTop = Math.max(
+                    0,
+                    displayCountRef.current - visibleRows,
+                );
+                handleTopLineChange(
+                    Math.max(0, Math.min(maxTop, member.startLine)),
+                );
+            },
+            [concatMemberList, handleTopLineChange],
         );
 
         // 현재 렌더 기준 맨 아래 여부 (상태바 tail 일시정지 표시용)
@@ -2435,18 +2653,21 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                                 !file ||
                                 file.compressed ||
                                 file.source === "s3" ||
-                                file.source === "merge"
+                                file.source === "merge" ||
+                                file.source === "concat"
                             }
                             title={
                                 file?.source === "merge"
                                     ? "병합 뷰는 병합 시점 스냅샷이라 tail 을 지원하지 않습니다"
-                                    : file?.source === "s3"
-                                      ? "S3 객체는 불변이므로 tail 을 지원하지 않습니다"
-                                      : file?.compressed
-                                        ? "압축 파일은 tail 을 지원하지 않습니다"
-                                        : file?.remote
-                                          ? "tail 모드 토글 (⌘T) — 원격: 1초 간격으로 확인합니다"
-                                          : "tail 모드 토글 (⌘T) — 파일 끝을 실시간으로 따라갑니다"
+                                    : file?.source === "concat"
+                                      ? "이어 보기 뷰는 열기 시점 스냅샷이라 tail 을 지원하지 않습니다"
+                                      : file?.source === "s3"
+                                        ? "S3 객체는 불변이므로 tail 을 지원하지 않습니다"
+                                        : file?.compressed
+                                          ? "압축 파일은 tail 을 지원하지 않습니다"
+                                          : file?.remote
+                                            ? "tail 모드 토글 (⌘T) — 원격: 1초 간격으로 확인합니다"
+                                            : "tail 모드 토글 (⌘T) — 파일 끝을 실시간으로 따라갑니다"
                             }
                             className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors flex items-center space-x-1.5 ${
                                 tailEnabled
@@ -2456,7 +2677,8 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                                 file &&
                                 !file.compressed &&
                                 file.source !== "s3" &&
-                                file.source !== "merge"
+                                file.source !== "merge" &&
+                                file.source !== "concat"
                                     ? "cursor-pointer"
                                     : "opacity-40 cursor-not-allowed"
                             }`}
@@ -2541,6 +2763,35 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                     </div>
                 )}
 
+                {/* 이어 보기 표시줄: 멤버 개수와 멤버 목록 패널 열기 버튼 */}
+                {isConcatView && concatMemberList.length > 0 && (
+                    <div className="h-8 shrink-0 px-3 flex items-center gap-x-3 border-b border-zinc-200 dark:border-zinc-800 bg-blue-50/50 dark:bg-blue-950/20">
+                        <span className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 shrink-0">
+                            이어 보기
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => setConcatPanelOpen((v) => !v)}
+                            className="flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 cursor-pointer"
+                            title="멤버 파일 목록을 엽니다 — 클릭하면 그 파일의 첫 줄로 이동합니다"
+                        >
+                            파일{" "}
+                            {concatMemberList.length.toLocaleString("ko-KR")}개
+                            <span className="text-[10px]">
+                                {concatPanelOpen ? "▴" : "▾"}
+                            </span>
+                        </button>
+                        <span
+                            className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate"
+                            title={concatMemberList
+                                .slice(0, 20)
+                                .map((m) => s3DisplayPath(m.path, null))
+                                .join("\n")}
+                        >
+                            {concatMemberList[0]?.displayName ?? ""} 외
+                        </span>
+                    </div>
+                )}
                 {/* 로테이션 안내 배너 (5초 후 자동 숨김) */}
                 {rotationReason && (
                     <div className="px-4 py-2 bg-sky-50 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300 text-xs flex items-center justify-between border-b border-sky-200 dark:border-sky-900">
@@ -2667,18 +2918,33 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                                 onPinchZoom={onFontSizeAdjust}
                                 isActive={isActive}
                                 bookmarks={
-                                    isMergeView ? undefined : bookmarkLineMap
+                                    isMergeView || isConcatView
+                                        ? undefined
+                                        : bookmarkLineMap
                                 }
                                 bookmarkMarkers={
-                                    isMergeView ? undefined : bookmarkMarkers
+                                    isMergeView || isConcatView
+                                        ? undefined
+                                        : bookmarkMarkers
                                 }
                                 onBookmarkToggle={
-                                    isMergeView ? undefined : toggleBookmarkAt
+                                    isMergeView || isConcatView
+                                        ? undefined
+                                        : toggleBookmarkAt
                                 }
                                 columns={columns}
                                 columnView={columnViewActive}
                                 onFieldFilter={handleFieldFilter}
                                 mergeSources={mergeChips}
+                                sourceBoundaries={isConcatView}
+                                makeChipTitle={
+                                    isConcatView
+                                        ? (src, line) =>
+                                              `${s3DisplayPath(src.path, null)} — 파일 안 ${(
+                                                  (line.sourceLine ?? 0) + 1
+                                              ).toLocaleString("ko-KR")}번째 줄`
+                                        : undefined
+                                }
                                 posError={
                                     errorMapEnabled &&
                                     !isMergeView &&
@@ -2720,6 +2986,28 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                                     onChangeNote={handleBookmarkNoteChange}
                                     onChangeColor={handleBookmarkColorChange}
                                     onDelete={handleBookmarkDelete}
+                                />
+                            )}
+                            {isConcatView && concatPanelOpen && (
+                                <ConcatMemberPanel
+                                    members={concatMemberList}
+                                    prefix={concatPrefix}
+                                    currentMember={currentConcatMember}
+                                    onNavigate={handleConcatMemberNavigate}
+                                    onOpenSeparately={() => {
+                                        setConcatPanelOpen(false);
+                                        onOpenPathsSeparate?.(
+                                            concatMemberList.map((m) => m.path),
+                                        );
+                                    }}
+                                    onMergeByTime={() => {
+                                        setConcatPanelOpen(false);
+                                        const current = currentFileRef.current;
+                                        if (current !== null) {
+                                            onMergeFromConcat?.(current.id);
+                                        }
+                                    }}
+                                    onClose={() => setConcatPanelOpen(false)}
                                 />
                             )}
                         </>
@@ -2775,6 +3063,16 @@ export const FileTab: React.FC<FileTabProps> = React.memo(
                     mergeSourcePaths={
                         isMergeView
                             ? mergeSourceList.map((s) => s.path)
+                            : undefined
+                    }
+                    concatMemberCount={
+                        isConcatView ? concatMemberList.length : null
+                    }
+                    concatMemberPaths={
+                        isConcatView
+                            ? concatMemberList.map((m) =>
+                                  s3DisplayPath(m.path, null),
+                              )
                             : undefined
                     }
                     overviewFraction={

@@ -6,12 +6,16 @@ import { listen, type Event as TauriEvent } from "@tauri-apps/api/event";
 import {
     getRecentFiles,
     getSettings,
+    installCli,
     loadSession,
     saveSession,
     takePendingOpen,
+    takePendingRequests,
     type FileInfo,
     type IndexProgress,
     type MenuEvent,
+    type OpenRequest,
+    type SessionTabEntry,
 } from "@/lib/ipc";
 import { checkForUpdate } from "@/lib/updater";
 import { useTauriListener } from "@/lib/useTauriListener";
@@ -32,8 +36,10 @@ import { FileTab } from "@/components/FileTab";
 import { TabBar, type TabMeta } from "@/components/TabBar";
 import { EmptyState } from "@/components/EmptyState";
 import { ShortcutsDialog } from "@/components/ShortcutsDialog";
-import { MergeDialog } from "@/components/MergeDialog";
-import { isMergePath, mergeTabTitle } from "@/lib/merge";
+import { MergeDialog, MAX_MERGE_SOURCES } from "@/components/MergeDialog";
+import { PatternOpenDialog } from "@/components/PatternOpenDialog";
+import { isMergePath, mergeTabTitle, baseNameOf } from "@/lib/merge";
+import { concatTabTitle, isConcatPath } from "@/lib/concat";
 import { RemoteOpenDialog } from "@/components/remote/RemoteOpenDialog";
 import {
     UpdateDialog,
@@ -107,6 +113,98 @@ export default function App() {
             }
         },
         [addTabsForPaths, activateTab],
+    );
+
+    // 이어 보기 탭 하나를 만든다. 멤버는 셸 glob처럼 이름순(바이트 순)으로 정렬한다.
+    const openConcatTab = useCallback(
+        (paths: string[], pattern?: string) => {
+            const sorted = [...paths].sort();
+            if (sorted.length === 0) return;
+            const names = sorted.map((p) => baseNameOf(p));
+            const id = `tab-${++tabSeqRef.current}`;
+            commitTabs([
+                ...tabsRef.current,
+                {
+                    id,
+                    // 실제 파일이 아닌 표시용 경로 — FileTab은 concatPaths로 openConcat을 호출한다
+                    path: `concat://${id}`,
+                    file: null,
+                    progress: null,
+                    tailOn: false,
+                    title: concatTabTitle(names),
+                    concatPaths: sorted,
+                    ...(pattern !== undefined
+                        ? { concatPattern: pattern }
+                        : {}),
+                },
+            ]);
+            activateTab(id);
+        },
+        [commitTabs, activateTab],
+    );
+
+    // 다중 파일 유입(⌘O 다중 선택/드래그 드롭/Finder 열기):
+    // 2개 이상이면 이어 보기 탭 하나로, 1개면 지금처럼 일반 탭으로 연다.
+    const openPathsAuto = useCallback(
+        (paths: string[]) => {
+            if (paths.length >= 2) {
+                openConcatTab(paths);
+            } else {
+                openPaths(paths);
+            }
+        },
+        [openConcatTab, openPaths],
+    );
+
+    // 패턴으로 연 경로들을 시간순 병합 뷰로 연다 (이어 보기 문서를 거쳐 멤버 재사용).
+    const openMergeFromPaths = useCallback(
+        (paths: string[]) => {
+            const sorted = [...paths].sort();
+            if (sorted.length < 2) return;
+            const id = `tab-${++tabSeqRef.current}`;
+            commitTabs([
+                ...tabsRef.current,
+                {
+                    id,
+                    path: `merge://${id}`,
+                    file: null,
+                    progress: null,
+                    tailOn: false,
+                    title: `병합: ${concatTabTitle(sorted.map(baseNameOf))}`,
+                    concatPaths: sorted,
+                    // -1 센티널: FileTab이 concat 문서를 먼저 만들고 그 멤버로 병합한다
+                    mergeFromConcatId: -1,
+                },
+            ]);
+            activateTab(id);
+        },
+        [commitTabs, activateTab],
+    );
+
+    // 이어 보기 탭의 멤버들로 시간순 병합 탭을 연다 (파일을 다시 열지 않는다)
+    const handleMergeFromConcat = useCallback(
+        (concatId: number) => {
+            const src = tabsRef.current.find((t) => t.file?.id === concatId);
+            const names = (src?.concatPaths ?? []).map((p) => baseNameOf(p));
+            const id = `tab-${++tabSeqRef.current}`;
+            commitTabs([
+                ...tabsRef.current,
+                {
+                    id,
+                    path: `merge://${id}`,
+                    file: null,
+                    progress: null,
+                    tailOn: false,
+                    title:
+                        names.length > 0
+                            ? `병합: ${concatTabTitle(names)}`
+                            : "병합: 이어 보기 멤버",
+                    mergeFromConcatId: concatId,
+                },
+            ]);
+            activateTab(id);
+        },
+        [commitTabs, activateTab],
     );
 
     // 탭 닫기: 닫힌 위치의 오른쪽(없으면 왼쪽) 탭을 활성화한다.
@@ -222,9 +320,15 @@ export default function App() {
     // 로그 병합 대화상자 표시 여부 (⌘⇧M)
     const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
 
-    // 병합 가능한 탭 = 파일이 열려 있고 병합 뷰가 아닌 탭 (병합 탭은 원본이 될 수 없다)
+    // 병합 가능한 탭 = 파일이 열린 일반 탭 (병합·이어 보기 탭은 원본이 될 수 없다)
     const mergeableTabs = useMemo(
-        () => tabs.filter((t) => t.file !== null && t.file.source !== "merge"),
+        () =>
+            tabs.filter(
+                (t) =>
+                    t.file !== null &&
+                    t.file.source !== "merge" &&
+                    t.file.source !== "concat",
+            ),
         [tabs],
     );
 
@@ -239,7 +343,7 @@ export default function App() {
                     files.push({ id: file.id, path: file.path });
                 }
             }
-            if (files.length < 2 || files.length > 8) return;
+            if (files.length < 2 || files.length > MAX_MERGE_SOURCES) return;
             const id = `tab-${++tabSeqRef.current}`;
             commitTabs([
                 ...cur,
@@ -297,6 +401,17 @@ export default function App() {
     const [remoteDialogOpen, setRemoteDialogOpen] = useState(false);
     // 단축키 도움말 모달 표시 여부 (⌘/)
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
+    // 패턴으로 열기 대화상자 표시 여부 (⌘⌥O)
+    const [patternDialogOpen, setPatternDialogOpen] = useState(false);
+    // 앱 전역 안내 토스트 (터미널 명령 설치 결과 등)
+    const [appToast, setAppToast] = useState<string | null>(null);
+
+    // 앱 토스트는 몇 초 후 자동으로 사라진다
+    useEffect(() => {
+        if (appToast === null) return;
+        const timer = setTimeout(() => setAppToast(null), 5000);
+        return () => clearTimeout(timer);
+    }, [appToast]);
 
     // 업데이트 다이얼로그 상태 (null이면 닫힘)와 관련 ref들
     const [updateDialog, setUpdateDialog] = useState<UpdateDialogState | null>(
@@ -336,11 +451,12 @@ export default function App() {
             });
             if (selected === null) return;
             const paths = Array.isArray(selected) ? selected : [selected];
-            openPaths(paths);
+            // 2개 이상 선택하면 이어 보기 탭 하나로 연다
+            openPathsAuto(paths);
         } catch (err) {
             console.error("파일 열기 다이얼로그 호출 실패:", err);
         }
-    }, [openPaths]);
+    }, [openPathsAuto]);
 
     // ===== 앱 업데이트 =====
 
@@ -437,6 +553,19 @@ export default function App() {
                 case "open_remote":
                     setRemoteDialogOpen(true);
                     break;
+                case "open_pattern":
+                    setPatternDialogOpen(true);
+                    break;
+                case "install_cli":
+                    // /usr/local/bin/riffle 래퍼 설치 — 결과 문구를 토스트로 표시
+                    void installCli()
+                        .then(setAppToast)
+                        .catch((e: unknown) =>
+                            setAppToast(
+                                e instanceof Error ? e.message : String(e),
+                            ),
+                        );
+                    break;
                 case "open_recent":
                     if (path) openPaths([path]);
                     break;
@@ -498,7 +627,7 @@ export default function App() {
         (handler) => listen<string[]>("open-files", handler),
         (event: TauriEvent<string[]>) => {
             if (event.payload && event.payload.length > 0) {
-                openPaths(event.payload);
+                openPathsAuto(event.payload);
             }
         },
     );
@@ -522,7 +651,7 @@ export default function App() {
             } else if (payload.type === "drop") {
                 setIsDragOver(false);
                 if (payload.paths && payload.paths.length > 0) {
-                    openPaths(payload.paths);
+                    openPathsAuto(payload.paths);
                 }
             }
         },
@@ -536,6 +665,92 @@ export default function App() {
     // 세션 복원은 앱 생애 동안 정확히 1회만 실행한다.
     // ref 가드로 막으므로 deps가 바뀌어 effect가 재실행돼도 중복 실행되지 않고,
     // cancelled 취소를 쓰지 않으므로 재실행이 진행 중인 복원을 중단시키지도 않는다.
+    // 세션 탭 항목 목록을 탭으로 만든다 (문자열=일반 파일, {kind:"concat"}=이어 보기).
+    // 반환값은 입력 순서대로 대응하는 탭 id 목록이다.
+    const addTabsForSession = useCallback(
+        (entries: SessionTabEntry[]): string[] => {
+            const base = tabsRef.current;
+            const next = [...base];
+            const ids: string[] = [];
+            for (const entry of entries) {
+                if (typeof entry === "string") {
+                    const found = next.find(
+                        (t) => t.path === entry || t.file?.path === entry,
+                    );
+                    if (found !== undefined) {
+                        ids.push(found.id);
+                        continue;
+                    }
+                    const id = `tab-${++tabSeqRef.current}`;
+                    next.push({
+                        id,
+                        path: entry,
+                        file: null,
+                        progress: null,
+                        tailOn: false,
+                    });
+                    ids.push(id);
+                    continue;
+                }
+                // 이어 보기 탭: 패턴으로 연 탭은 패턴을 저장해 두고
+                // FileTab이 expand_glob_paths로 다시 펼쳐 연다 (새 파일 포함)
+                const id = `tab-${++tabSeqRef.current}`;
+                const memberPaths = entry.paths ?? [];
+                const names = memberPaths.map((p) => baseNameOf(p));
+                next.push({
+                    id,
+                    path: `concat://${id}`,
+                    file: null,
+                    progress: null,
+                    tailOn: false,
+                    title:
+                        names.length > 0
+                            ? concatTabTitle(names)
+                            : (entry.pattern ?? "이어 보기"),
+                    ...(memberPaths.length > 0
+                        ? { concatPaths: memberPaths }
+                        : {}),
+                    ...(entry.pattern !== undefined
+                        ? { concatPattern: entry.pattern }
+                        : {}),
+                });
+                ids.push(id);
+            }
+            if (next.length !== base.length) {
+                commitTabs(next);
+            }
+            return ids;
+        },
+        [commitTabs],
+    );
+
+    // 터미널 `riffle` 명령의 열기 요청 한 건을 처리한다.
+    // pattern은 FileTab이 expand_glob_paths로 펼치는 이어 보기 탭으로,
+    // paths는 다중 유입 규칙(2개 이상이면 이어 보기)과 동일하게 연다.
+    const handleOpenRequest = useCallback(
+        (req: OpenRequest) => {
+            if (req.pattern !== undefined) {
+                const ids = addTabsForSession([
+                    { kind: "concat", pattern: req.pattern },
+                ]);
+                if (ids.length > 0) {
+                    activateTab(ids[ids.length - 1]);
+                }
+            } else if (req.paths !== undefined && req.paths.length > 0) {
+                openPathsAuto(req.paths);
+            }
+        },
+        [addTabsForSession, activateTab, openPathsAuto],
+    );
+
+    // 앱이 떠 있는 동안 도착한 터미널 명령의 열기 요청
+    useTauriListener(
+        (handler) => listen<OpenRequest>("open-request", handler),
+        (event: TauriEvent<OpenRequest>) => {
+            handleOpenRequest(event.payload);
+        },
+    );
+
     const restoreStartedRef = useRef(false);
     useEffect(() => {
         if (restoreStartedRef.current) return;
@@ -544,7 +759,7 @@ export default function App() {
             try {
                 const session = await loadSession();
                 if (session !== null && session.paths.length > 0) {
-                    const ids = addTabsForPaths(session.paths);
+                    const ids = addTabsForSession(session.paths);
                     const ai = session.activeIndex;
                     const idx =
                         ai !== null && ai >= 0 && ai < ids.length
@@ -558,22 +773,37 @@ export default function App() {
             try {
                 const pending = await takePendingOpen();
                 if (pending.length > 0) {
-                    openPaths(pending);
+                    openPathsAuto(pending);
                 }
             } catch (err) {
                 console.warn("대기 파일 경로 조회 실패:", err);
             }
+            // 콜드 스타트로 도착한 터미널 명령의 열기 요청도 같은 자리에서 처리한다
+            try {
+                const pending = await takePendingRequests();
+                for (const req of pending) {
+                    handleOpenRequest(req);
+                }
+            } catch (err) {
+                console.warn("대기 열기 요청 조회 실패:", err);
+            }
             setSessionReady(true);
         })();
-    }, [addTabsForPaths, activateTab, openPaths]);
+    }, [addTabsForSession, activateTab, openPathsAuto, handleOpenRequest]);
 
     // 탭 목록/활성 탭 변경을 500ms 디바운스로 세션에 저장한다.
     // 병합 탭은 재현할 수 없으므로 세션에 저장하지 않는다 (원본 탭만 저장).
+    // 이어 보기 탭은 멤버 경로 목록(패턴으로 열었으면 패턴)으로 저장한다.
     // 진행률 같은 표시용 필드 변경은 키에 포함하지 않아 저장을 유발하지 않는다.
     const sessionKey = useMemo(
         () =>
             `${activeTabId ?? ""}#${tabs
-                .map((t) => t.file?.path ?? t.path)
+                .map(
+                    (t) =>
+                        t.file?.path ??
+                        t.concatPattern ??
+                        (t.concatPaths ?? []).join(",") + t.path,
+                )
                 .join("\n")}`,
         [tabs, activeTabId],
     );
@@ -585,9 +815,32 @@ export default function App() {
             const restorable = cur.filter(
                 (t) =>
                     t.mergeSourceIds === undefined &&
-                    !isMergePath(t.file?.path ?? t.path),
+                    t.mergeFromConcatId === undefined &&
+                    !isMergePath(t.file?.path ?? t.path) &&
+                    // 멤버 경로도 패턴도 모르는 이어 보기 탭은 재현할 수 없다
+                    (t.file?.source !== "concat" ||
+                        t.concatPaths !== undefined ||
+                        t.concatPattern !== undefined),
             );
-            const paths = restorable.map((t) => t.file?.path ?? t.path);
+            const paths: SessionTabEntry[] = restorable.map((t) => {
+                const virtual = t.file?.path ?? t.path;
+                if (
+                    t.concatPaths !== undefined ||
+                    t.concatPattern !== undefined ||
+                    t.file?.source === "concat" ||
+                    isConcatPath(virtual)
+                ) {
+                    // 패턴으로 연 탭은 패턴을 저장해 복원 시 다시 펼친다
+                    if (t.concatPattern !== undefined) {
+                        return {
+                            kind: "concat" as const,
+                            pattern: t.concatPattern,
+                        };
+                    }
+                    return { kind: "concat" as const, paths: t.concatPaths };
+                }
+                return virtual;
+            });
             const ai = restorable.findIndex(
                 (t) => t.id === activeTabIdRef.current,
             );
@@ -647,7 +900,10 @@ export default function App() {
                 if (e.code === "KeyM") {
                     e.preventDefault();
                     const count = tabsRef.current.filter(
-                        (t) => t.file !== null && t.file.source !== "merge",
+                        (t) =>
+                            t.file !== null &&
+                            t.file.source !== "merge" &&
+                            t.file.source !== "concat",
                     ).length;
                     if (count >= 2) {
                         setMergeDialogOpen(true);
@@ -713,6 +969,7 @@ export default function App() {
                     recentFiles={recentFiles}
                     onOpenDialog={() => void handleOpenDialog()}
                     onOpenRemote={() => setRemoteDialogOpen(true)}
+                    onOpenPattern={() => setPatternDialogOpen(true)}
                     onOpenPath={(path) => openPaths([path])}
                     onShowShortcuts={() => setShortcutsOpen(true)}
                 />
@@ -723,6 +980,9 @@ export default function App() {
                         tabId={tab.id}
                         path={tab.path}
                         mergeSourceIds={tab.mergeSourceIds ?? null}
+                        concatPaths={tab.concatPaths ?? null}
+                        concatPattern={tab.concatPattern ?? null}
+                        mergeFromConcatId={tab.mergeFromConcatId ?? null}
                         isActive={tab.id === activeTabId}
                         fontSize={fontSize}
                         syntaxEnabled={syntaxEnabled}
@@ -740,6 +1000,8 @@ export default function App() {
                         onTailChange={handleTabTailChange}
                         onFontSizeAdjust={adjustFontSize}
                         onJumpToSource={handleJumpToSource}
+                        onOpenPathsSeparate={openPaths}
+                        onMergeFromConcat={handleMergeFromConcat}
                         gotoRequest={gotoRequests[tab.id] ?? null}
                     />
                 ))
@@ -759,6 +1021,26 @@ export default function App() {
                 <RemoteOpenDialog
                     onClose={() => setRemoteDialogOpen(false)}
                     onOpenPaths={(paths) => openPaths(paths)}
+                    onOpenConcatPaths={(paths) => openConcatTab(paths)}
+                />
+            )}
+
+            {/* 패턴으로 열기 모달 (⌘⌥O / 빈 화면 링크) */}
+            {patternDialogOpen && (
+                <PatternOpenDialog
+                    onClose={() => setPatternDialogOpen(false)}
+                    onConcat={(paths, pattern) => {
+                        setPatternDialogOpen(false);
+                        openConcatTab(paths, pattern);
+                    }}
+                    onMerge={(paths) => {
+                        setPatternDialogOpen(false);
+                        openMergeFromPaths(paths);
+                    }}
+                    onSeparate={(paths) => {
+                        setPatternDialogOpen(false);
+                        openPaths(paths);
+                    }}
                 />
             )}
 
@@ -783,6 +1065,13 @@ export default function App() {
             {/* 단축키 도움말 모달 (⌘/) */}
             {shortcutsOpen && (
                 <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />
+            )}
+
+            {/* 앱 전역 안내 토스트 */}
+            {appToast && (
+                <div className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 rounded-md bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 text-xs font-medium shadow-lg select-text">
+                    {appToast}
+                </div>
             )}
         </div>
     );

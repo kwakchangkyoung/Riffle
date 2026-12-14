@@ -5,6 +5,7 @@ interface EmptyStateProps {
     recentFiles: string[];
     onOpenDialog: () => void;
     onOpenRemote: () => void;
+    onOpenPattern: () => void;
     onOpenPath: (path: string) => void;
     onShowShortcuts: () => void;
 }
@@ -17,6 +18,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
     recentFiles,
     onOpenDialog,
     onOpenRemote,
+    onOpenPattern,
     onOpenPath,
     onShowShortcuts,
 }) => {
@@ -60,6 +62,17 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
                     className="mt-1 px-3 py-1.5 text-xs font-medium rounded-md bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
                 >
                     원격 파일 열기 (⌘⇧O)
+                </button>
+                {/* 패턴으로 열기 — glob 패턴으로 여러 파일을 이어 본다 */}
+                <button
+                    type="button"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenPattern();
+                    }}
+                    className="px-3 py-1.5 text-xs font-medium rounded-md bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 cursor-pointer"
+                >
+                    패턴으로 열기 (⌘⌥O)
                 </button>
                 {/* 단축키 도움말 링크 */}
                 <button

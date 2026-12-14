@@ -224,6 +224,9 @@ pub struct AppState {
     pub recent_files: Mutex<Vec<String>>,
     /// Finder 파일 연결로 열린 경로 목록 (콜드 스타트 시 프론트 리스너 등록 전 도착분)
     pub pending_open: Mutex<Vec<String>>,
+    /// 터미널 riffle 명령의 .riffle-list 목록 파일에서 파싱한 열기 요청
+    /// (콜드 스타트 시 프론트 리스너 등록 전 도착분)
+    pub pending_requests: Mutex<Vec<crate::cli::OpenRequestDto>>,
     /// 프론트가 take_pending_open을 호출했는지 여부 (호출 = 프론트 준비 완료)
     pub front_ready: AtomicBool,
     /// 원격(SFTP) 연결 풀. 앱 전역으로 하나만 두고 호스트별 참조 카운트로 관리한다.
@@ -264,6 +267,7 @@ impl Default for AppState {
             next_filter_id: AtomicU32::new(1),
             recent_files: Mutex::new(Vec::new()),
             pending_open: Mutex::new(Vec::new()),
+            pending_requests: Mutex::new(Vec::new()),
             front_ready: AtomicBool::new(false),
             remote_pool: SftpPool::new(Transport::Ssh),
             s3_pool: S3Pool::new(),
@@ -738,6 +742,25 @@ impl AppState {
     pub fn take_pending_open(&self) -> Vec<String> {
         self.front_ready.store(true, Ordering::Relaxed);
         std::mem::take(&mut *self.pending_open.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// 터미널 명령의 열기 요청을 대기 목록에 추가한다 (프론트 준비 전 누적용).
+    pub fn push_pending_requests(&self, requests: Vec<crate::cli::OpenRequestDto>) {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(requests);
+    }
+
+    /// 보관된 열기 요청 목록을 꺼내고 비운다.
+    /// take_pending_open과 함께 시작 시 1회 호출된다 (front_ready는 그쪽에서 세운다).
+    pub fn take_pending_requests(&self) -> Vec<crate::cli::OpenRequestDto> {
+        std::mem::take(
+            &mut *self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
     }
 
     /// 프론트가 준비 완료(take_pending_open 호출)했는지 반환한다.

@@ -114,6 +114,8 @@ export interface RemoteFileListProps<E extends RemoteListEntry> {
     onEnterDir: (name: string) => void;
     /** 파일을 연다 (더블클릭·열기 버튼 공용). entries 는 현재까지 받은 항목 전체 */
     onOpen: (names: string[], entries: E[]) => void;
+    /** 선택한 파일들을 하나의 이어 보기 뷰로 연다 (2개 이상 선택 시). 미지정이면 이어 보기 버튼을 숨긴다 */
+    onOpenConcat?: (names: string[], entries: E[]) => void;
     /** 대화상자 [취소] 버튼 */
     onCancel: () => void;
     /** 목록이 비었을 때의 안내 문구 */
@@ -139,6 +141,7 @@ export function RemoteFileList<E extends RemoteListEntry>({
     startStream,
     onEnterDir,
     onOpen,
+    onOpenConcat,
     onCancel,
     emptyText,
     itemName,
@@ -553,11 +556,26 @@ export function RemoteFileList<E extends RemoteListEntry>({
                         수정 시각{sortMark("mtime")}
                     </button>
                 </div>
-                {/* 가상 스크롤 본문 */}
+                {/* 가상 스크롤 본문 — 포커스를 받아 ⌘A 전체 선택을 처리한다 */}
                 <div
                     ref={scrollRef}
+                    tabIndex={0}
                     onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-                    className="flex-1 min-h-0 overflow-auto"
+                    onKeyDown={(e) => {
+                        // ⌘A/Ctrl+A: 현재 보이는(필터 적용된) 파일 전체 선택
+                        if (
+                            (e.metaKey || e.ctrlKey) &&
+                            !e.shiftKey &&
+                            !e.altKey &&
+                            e.key === "a"
+                        ) {
+                            e.preventDefault();
+                            setSelected(
+                                new Set(fileEntries.map((f) => f.name)),
+                            );
+                        }
+                    }}
+                    className="flex-1 min-h-0 overflow-auto focus:outline-none"
                 >
                     {status === "loading" && entries.length === 0 ? (
                         <div className="px-3 py-6 text-center text-xs text-zinc-400 dark:text-zinc-500">
@@ -704,7 +722,7 @@ export function RemoteFileList<E extends RemoteListEntry>({
             <div className="shrink-0 flex items-center justify-between px-4 py-2.5 border-t border-zinc-200 dark:border-zinc-800">
                 <span className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                     {selected.size > 0
-                        ? `${selected.size}개 ${itemName} 선택됨 (Shift/Cmd+클릭으로 다중 선택)`
+                        ? `${selected.size}개 ${itemName} 선택됨 (Shift/Cmd+클릭, ⌘A 전체)`
                         : hintText}
                 </span>
                 <div className="flex items-center gap-2">
@@ -715,17 +733,50 @@ export function RemoteFileList<E extends RemoteListEntry>({
                     >
                         취소
                     </button>
-                    <button
-                        type="button"
-                        onClick={() =>
-                            onOpen([...selected], entriesRef.current)
-                        }
-                        disabled={selected.size === 0}
-                        className="px-3 py-1.5 text-xs font-medium rounded-md bg-zinc-900 text-zinc-50 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 disabled:opacity-40 cursor-pointer"
-                    >
-                        열기
-                        {selected.size > 1 ? ` (${selected.size})` : ""}
-                    </button>
+                    {selected.size >= 2 && onOpenConcat !== undefined ? (
+                        <>
+                            <button
+                                type="button"
+                                onClick={() =>
+                                    onOpen([...selected], entriesRef.current)
+                                }
+                                disabled={selected.size > 50}
+                                title={
+                                    selected.size > 50
+                                        ? "50개를 넘어 각각 탭으로 열 수 없습니다"
+                                        : "선택한 파일을 각각 탭으로 엽니다"
+                                }
+                                className="px-3 py-1.5 text-xs font-medium rounded-md bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 disabled:opacity-40 cursor-pointer"
+                            >
+                                각각 탭
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() =>
+                                    onOpenConcat(
+                                        [...selected].sort(),
+                                        entriesRef.current,
+                                    )
+                                }
+                                title="선택한 파일을 이름순으로 이어 붙인 뷰 하나로 엽니다"
+                                className="px-3 py-1.5 text-xs font-medium rounded-md bg-zinc-900 text-zinc-50 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 cursor-pointer"
+                            >
+                                이어 보기 ({selected.size})
+                            </button>
+                        </>
+                    ) : (
+                        <button
+                            type="button"
+                            onClick={() =>
+                                onOpen([...selected], entriesRef.current)
+                            }
+                            disabled={selected.size === 0}
+                            className="px-3 py-1.5 text-xs font-medium rounded-md bg-zinc-900 text-zinc-50 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200 disabled:opacity-40 cursor-pointer"
+                        >
+                            열기
+                            {selected.size > 1 ? ` (${selected.size})` : ""}
+                        </button>
+                    )}
                 </div>
             </div>
         </>
